@@ -66,7 +66,11 @@ public class PolymarketAccountService implements AccountService {
       return new AccountInfo(address != null ? address : "simulated_polymarket", Wallet.Builder.from(balances).id("simulated").build());
     }
 
-    long timestamp = System.currentTimeMillis();
+    // POLY_TIMESTAMP is seconds (matches py-clob-client and the rest of the CLOB
+    // L2 endpoints). Pre-fix this used milliseconds, which Polymarket rejects as
+    // an invalid signature → the call always 401'd and the catch swallowed it,
+    // returning a fabricated 0.00 USDC balance.
+    long timestamp = System.currentTimeMillis() / 1000L;
     String method = "GET";
     String path = "/balance-allowance?asset_type=COLLATERAL&signature_type=0";
     String signature = buildPolyHmacSignature(secret, timestamp, method, path, "");

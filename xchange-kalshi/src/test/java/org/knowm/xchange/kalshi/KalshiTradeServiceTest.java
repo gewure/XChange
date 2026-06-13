@@ -157,6 +157,75 @@ public class KalshiTradeServiceTest {
   }
 
   @Test
+  void placeLimitOrder_upPair_resolvesToConfiguredKalshiTickerAndYesSide() throws Exception {
+    // Arrange — operator's per-pair ticker mapping (mirrors Lich's leecher map).
+    java.util.Map<String, String> tickerMap = new java.util.HashMap<>();
+    tickerMap.put("BTC-5M-UP", "BTC-13JUN26-T60000");
+    exchange.getExchangeSpecification().setExchangeSpecificParametersItem("kalshi_tickers", tickerMap);
+
+    CurrencyPair pair = new CurrencyPair("BTC-5M-UP", "USD");
+    LimitOrder order = new LimitOrder.Builder(OrderType.BID, pair)
+        .originalAmount(BigDecimal.valueOf(10))
+        .limitPrice(BigDecimal.valueOf(0.60))
+        .build();
+
+    mockResponseBody = ResponseBody.create("{\"order\":{\"order_id\":\"ord-up\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    String id = tradeService.placeLimitOrder(order);
+    assertThat(id).isEqualTo("ord-up");
+
+    ArgumentCaptor<Request> cap = ArgumentCaptor.forClass(Request.class);
+    verify(mockClient).newCall(cap.capture());
+    okio.Buffer buf = new okio.Buffer();
+    cap.getValue().body().writeTo(buf);
+    String body = buf.readUtf8();
+    assertThat(body).contains("\"ticker\":\"BTC-13JUN26-T60000\"");
+    assertThat(body).contains("\"side\":\"yes\"");
+    assertThat(body).contains("\"action\":\"buy\"");
+    assertThat(body).contains("\"yes_price\":60");
+    assertThat(body).contains("\"no_price\":40");
+  }
+
+  @Test
+  void placeLimitOrder_downPair_usesNoSideAndInvertsPriceToNo() throws Exception {
+    java.util.Map<String, String> tickerMap = new java.util.HashMap<>();
+    tickerMap.put("BTC-5M-DOWN", "BTC-13JUN26-T60000");
+    exchange.getExchangeSpecification().setExchangeSpecificParametersItem("kalshi_tickers", tickerMap);
+
+    // For a DOWN pair, our internal "price" is the probability of DOWN (i.e. the NO price).
+    // Operator-facing limit 0.60 means: buy NO contracts at 60 cents each.
+    CurrencyPair pair = new CurrencyPair("BTC-5M-DOWN", "USD");
+    LimitOrder order = new LimitOrder.Builder(OrderType.BID, pair)
+        .originalAmount(BigDecimal.valueOf(10))
+        .limitPrice(BigDecimal.valueOf(0.60))
+        .build();
+
+    mockResponseBody = ResponseBody.create("{\"order\":{\"order_id\":\"ord-dn\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    tradeService.placeLimitOrder(order);
+
+    ArgumentCaptor<Request> cap = ArgumentCaptor.forClass(Request.class);
+    verify(mockClient).newCall(cap.capture());
+    okio.Buffer buf = new okio.Buffer();
+    cap.getValue().body().writeTo(buf);
+    String body = buf.readUtf8();
+    assertThat(body).contains("\"ticker\":\"BTC-13JUN26-T60000\"");
+    assertThat(body).contains("\"side\":\"no\"");
+    assertThat(body).contains("\"action\":\"buy\"");
+    // For NO side: no_price = the limit (60), yes_price = 100 - 60 = 40
+    assertThat(body).contains("\"no_price\":60");
+    assertThat(body).contains("\"yes_price\":40");
+  }
+
+  @Test
   void getOrder_executedYes_returnsFilledStatusAndFillPrice() throws Exception {
     mockResponseBody = ResponseBody.create(
         "{\"order\":{\"order_id\":\"ord-x\",\"status\":\"executed\",\"side\":\"yes\"," +

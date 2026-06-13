@@ -60,14 +60,30 @@ public class KalshiTradeService implements TradeService {
       throw new ExchangeException("Exchange credentials not configured");
     }
 
-    String ticker = limitOrder.getInstrument().toString();
-    if (ticker.contains("/")) {
-      ticker = ticker.split("/")[0];
-    }
+    // The caller passes our internal pair name (e.g. "BTC-5M-UP") as the
+    // instrument base. Kalshi expects its rolling-series ticker (e.g.
+    // "BTC-13JUN26-T60000"). Resolve via the kalshi_tickers spec map
+    // populated by BinaryExchangeGateway; fall back to the raw base if no
+    // mapping is configured (covers ad-hoc tests that already pass a real
+    // Kalshi ticker).
+    String pairBase = limitOrder.getInstrument().toString();
+    if (pairBase.contains("/")) pairBase = pairBase.split("/")[0];
+    String ticker = resolveKalshiTicker(pairBase);
+
+    // Derive Kalshi `side` (yes/no) from our pair direction. Pre-fix this
+    // field was omitted, so Kalshi defaulted unpredictably and DOWN orders
+    // ended up buying YES contracts.
+    boolean isDown = pairBase.toUpperCase().contains("-DOWN");
+    String side = isDown ? "no" : "yes";
+
     String action = limitOrder.getType() == OrderType.BID ? "buy" : "sell";
 
     BigDecimal limitPrice = limitOrder.getLimitPrice();
-    int yesPriceCents = limitPrice.multiply(BigDecimal.valueOf(100)).intValue();
+    // For a NO-side order the limit price is the NO leg's price; yes_price is
+    // its complement. For a YES-side order the opposite holds.
+    int sideCents = limitPrice.multiply(BigDecimal.valueOf(100)).intValue();
+    int yesPriceCents = isDown ? (100 - sideCents) : sideCents;
+    int noPriceCents = 100 - yesPriceCents;
 
     BigDecimal amount = limitOrder.getOriginalAmount();
     int count = amount.intValue();
@@ -78,9 +94,10 @@ public class KalshiTradeService implements TradeService {
     ObjectNode body = mapper.createObjectNode();
     body.put("ticker", ticker);
     body.put("action", action);
+    body.put("side", side);
     body.put("type", "limit");
     body.put("yes_price", yesPriceCents);
-    body.put("no_price", 100 - yesPriceCents);
+    body.put("no_price", noPriceCents);
     body.put("count", count);
     body.put("client_order_id", clientOrderId);
 
@@ -273,5 +290,22 @@ public class KalshiTradeService implements TradeService {
           .build();
       return out;
     }
+  }
+
+  /**
+   * Translates an internal Binarytrader pair name ("BTC-5M-UP") into the
+   * Kalshi rolling-series ticker that Lich + the BinaryExchangeGateway
+   * configured. If no mapping is set, returns the input unchanged so legacy
+   * code that already passes a Kalshi ticker still works.
+   */
+  @SuppressWarnings("unchecked")
+  private String resolveKalshiTicker(String pairBase) {
+    Object raw = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("kalshi_tickers");
+    if (raw instanceof java.util.Map) {
+      java.util.Map<String, String> map = (java.util.Map<String, String>) raw;
+      String resolved = map.get(pairBase);
+      if (resolved != null && !resolved.isBlank()) return resolved;
+    }
+    return pairBase;
   }
 }
