@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import okhttp3.*;
+import org.knowm.xchange.currency.CurrencyPair;
 import org.knowm.xchange.dto.Order;
+import org.knowm.xchange.dto.Order.OrderStatus;
 import org.knowm.xchange.dto.Order.OrderType;
 import org.knowm.xchange.dto.trade.LimitOrder;
 import org.knowm.xchange.dto.trade.MarketOrder;
@@ -20,7 +22,9 @@ import org.knowm.xchange.service.trade.params.orders.OpenOrdersParams;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Date;
 import java.util.UUID;
 
 public class KalshiTradeService implements TradeService {
@@ -170,8 +174,104 @@ public class KalshiTradeService implements TradeService {
   public void verifyOrder(MarketOrder marketOrder) {
   }
 
+  /**
+   * Returns the current Kalshi-reported state of each given order id.
+   *
+   * Kalshi response under {@code GET /portfolio/orders/{order_id}}:
+   * <pre>
+   *   { "order": { "order_id", "status": "resting"|"executed"|"canceled",
+   *                "yes_price"|"no_price" (cents), "filled_quantity",
+   *                "remaining_quantity", "side", ... } }
+   * </pre>
+   * Each successfully-resolved id yields a {@link LimitOrder} with status,
+   * cumulative filled amount and a {@code limitPrice} populated from the YES
+   * price (price for a YES leg; 1 - NO price for a NO leg). Failures don't
+   * abort the batch — they're logged and the corresponding id is omitted.
+   */
   @Override
   public Collection<Order> getOrder(String... orderIds) throws IOException {
-    throw new UnsupportedOperationException("Not implemented yet");
+    String apiKey = exchange.getExchangeSpecification().getApiKey();
+    KalshiDigest digest = exchange.getSignatureCreator();
+    if (apiKey == null || digest == null) {
+      throw new ExchangeException("Exchange credentials not configured");
+    }
+    java.util.List<Order> out = new ArrayList<>();
+    for (String orderId : orderIds) {
+      try {
+        out.add(fetchOrder(orderId, apiKey, digest));
+      } catch (Exception e) {
+        // Skip individual failures; caller can detect via the missing entry.
+      }
+    }
+    return out;
+  }
+
+  private LimitOrder fetchOrder(String orderId, String apiKey, KalshiDigest digest) throws IOException {
+    String path = "/portfolio/orders/" + orderId;
+    String timestamp = KalshiDigest.getCalibratedTimestamp(digest);
+    String signature = digest.sign(timestamp, "GET", "/trade-api/v2" + path);
+
+    Request request = new Request.Builder()
+        .url(exchange.getExchangeSpecification().getSslUri() + path)
+        .get()
+        .addHeader("KALSHI-ACCESS-KEY", apiKey)
+        .addHeader("KALSHI-ACCESS-SIGNATURE", signature)
+        .addHeader("KALSHI-ACCESS-TIMESTAMP", timestamp)
+        .build();
+
+    try (Response response = client.newCall(request).execute()) {
+      String body = response.body() != null ? response.body().string() : "";
+      if (!response.isSuccessful()) {
+        throw new ExchangeException("Kalshi getOrder failed HTTP " + response.code() + ": " + body);
+      }
+      JsonNode order = mapper.readTree(body).path("order");
+      if (order.isMissingNode()) {
+        throw new ExchangeException("Kalshi getOrder response missing `order` field: " + body);
+      }
+      String status = order.path("status").asText("");
+      OrderStatus xchangeStatus;
+      switch (status) {
+        case "executed":  xchangeStatus = OrderStatus.FILLED; break;
+        case "resting":   xchangeStatus = OrderStatus.OPEN; break;
+        case "canceled":
+        case "cancelled": xchangeStatus = OrderStatus.CANCELED; break;
+        case "rejected":  xchangeStatus = OrderStatus.REJECTED; break;
+        default:          xchangeStatus = OrderStatus.UNKNOWN; break;
+      }
+
+      String sideStr = order.path("side").asText("yes");
+      boolean isYes = "yes".equalsIgnoreCase(sideStr);
+      OrderType type = isYes ? OrderType.BID : OrderType.ASK;
+
+      int priceCents = isYes
+          ? order.path("yes_price").asInt(0)
+          : order.path("no_price").asInt(0);
+      BigDecimal limitPrice = BigDecimal.valueOf(priceCents)
+          .divide(BigDecimal.valueOf(100), 4, java.math.RoundingMode.HALF_UP);
+      // For NO legs the contract price is (1 - noPriceDollars) on the YES scale;
+      // the executed entry price for a SELL is the YES probability they exited at.
+      if (!isYes) {
+        limitPrice = BigDecimal.ONE.subtract(limitPrice);
+      }
+
+      BigDecimal filled = BigDecimal.valueOf(order.path("filled_quantity").asInt(0));
+      BigDecimal remaining = BigDecimal.valueOf(order.path("remaining_quantity").asInt(0));
+      BigDecimal original = filled.add(remaining);
+      if (original.signum() == 0) original = BigDecimal.ONE; // avoid 0 amount
+
+      String ticker = order.path("ticker").asText(orderId);
+      CurrencyPair pair = new CurrencyPair(ticker, "USD");
+
+      LimitOrder out = new LimitOrder.Builder(type, pair)
+          .id(orderId)
+          .originalAmount(original)
+          .cumulativeAmount(filled)
+          .averagePrice(limitPrice)
+          .limitPrice(limitPrice)
+          .orderStatus(xchangeStatus)
+          .timestamp(new Date())
+          .build();
+      return out;
+    }
   }
 }

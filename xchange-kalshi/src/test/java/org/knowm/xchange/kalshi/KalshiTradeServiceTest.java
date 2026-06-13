@@ -143,16 +143,88 @@ public class KalshiTradeServiceTest {
   void testCancelOrder_success() throws Exception {
     // Arrange
     ArgumentCaptor<Request> requestCaptor = ArgumentCaptor.forClass(Request.class);
-    
+
     // Act
     boolean cancelled = tradeService.cancelOrder("ord-12345");
-    
+
     // Assert
     assertThat(cancelled).isTrue();
     verify(mockClient).newCall(requestCaptor.capture());
-    
+
     Request sentRequest = requestCaptor.getValue();
     assertThat(sentRequest.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/orders/ord-12345");
     assertThat(sentRequest.method()).isEqualTo("DELETE");
+  }
+
+  @Test
+  void getOrder_executedYes_returnsFilledStatusAndFillPrice() throws Exception {
+    mockResponseBody = ResponseBody.create(
+        "{\"order\":{\"order_id\":\"ord-x\",\"status\":\"executed\",\"side\":\"yes\"," +
+                "\"yes_price\":62,\"no_price\":38,\"filled_quantity\":10,\"remaining_quantity\":0," +
+                "\"ticker\":\"BTC-13JUN26-T60000\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-x");
+    assertThat(orders).hasSize(1);
+    org.knowm.xchange.dto.Order o = orders.iterator().next();
+    assertThat(o.getStatus()).isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.FILLED);
+    assertThat(o.getId()).isEqualTo("ord-x");
+    assertThat(o.getCumulativeAmount()).isEqualByComparingTo(BigDecimal.valueOf(10));
+    assertThat(o.getAveragePrice()).isEqualByComparingTo(new BigDecimal("0.62"));
+
+    ArgumentCaptor<Request> cap = ArgumentCaptor.forClass(Request.class);
+    verify(mockClient).newCall(cap.capture());
+    Request req = cap.getValue();
+    assertThat(req.method()).isEqualTo("GET");
+    assertThat(req.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/orders/ord-x");
+  }
+
+  @Test
+  void getOrder_restingNoSide_invertsPriceTo1MinusNoCents() throws Exception {
+    mockResponseBody = ResponseBody.create(
+        "{\"order\":{\"order_id\":\"ord-y\",\"status\":\"resting\",\"side\":\"no\"," +
+                "\"yes_price\":40,\"no_price\":58,\"filled_quantity\":0,\"remaining_quantity\":5," +
+                "\"ticker\":\"BTC-13JUN26-T60000\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-y");
+    org.knowm.xchange.dto.Order o = orders.iterator().next();
+    assertThat(o.getStatus()).isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.OPEN);
+    // NO leg → 1 - 0.58 = 0.42 (the equivalent YES probability)
+    assertThat(o.getAveragePrice()).isEqualByComparingTo(new BigDecimal("0.42"));
+    assertThat(o.getCumulativeAmount()).isEqualByComparingTo(BigDecimal.ZERO);
+  }
+
+  @Test
+  void getOrder_canceledStatus_returnsCanceled() throws Exception {
+    mockResponseBody = ResponseBody.create(
+        "{\"order\":{\"order_id\":\"ord-z\",\"status\":\"canceled\",\"side\":\"yes\"," +
+                "\"yes_price\":50,\"no_price\":50,\"filled_quantity\":0,\"remaining_quantity\":0," +
+                "\"ticker\":\"BTC-13JUN26-T60000\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-z");
+    assertThat(orders.iterator().next().getStatus())
+        .isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.CANCELED);
+  }
+
+  @Test
+  void getOrder_httpError_swallowsAndSkipsId() throws Exception {
+    mockResponseBody = ResponseBody.create("error", MediaType.get("text/plain"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(500).message("Server Error").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-fail");
+    assertThat(orders).isEmpty();
   }
 }

@@ -19,6 +19,7 @@ import org.knowm.xchange.dto.trade.UserTrades;
 import org.knowm.xchange.polymarket.clob.PolymarketDomain;
 import org.knowm.xchange.polymarket.clob.PolymarketEIP712Signer;
 import org.knowm.xchange.polymarket.clob.PolymarketOrder;
+import org.knowm.xchange.polymarket.clob.PolymarketTokenResolver;
 import org.knowm.xchange.service.trade.TradeService;
 import org.knowm.xchange.service.trade.params.CancelOrderByIdParams;
 import org.knowm.xchange.service.trade.params.CancelOrderParams;
@@ -67,10 +68,16 @@ public class PolymarketTradeService implements TradeService {
     private OkHttpClient client = new OkHttpClient();
     private final ObjectMapper mapper = new ObjectMapper();
     private final SecureRandom random = new SecureRandom();
+    private PolymarketTokenResolver tokenResolver = new PolymarketTokenResolver();
 
     public PolymarketTradeService(Exchange exchange, Polymarket polymarket) {
         this.exchange = exchange;
         this.polymarket = polymarket;
+    }
+
+    /** Test hook: override the resolver so the suite stays offline. */
+    void setTokenResolver(PolymarketTokenResolver resolver) {
+        this.tokenResolver = resolver;
     }
 
     @Override
@@ -233,9 +240,94 @@ public class PolymarketTradeService implements TradeService {
     public void verifyOrder(MarketOrder marketOrder) {
     }
 
+    /**
+     * Polymarket exposes order status via the data API under
+     * {@code GET /data/order?id=<orderID>}. Response shape (per Polymarket
+     * py-clob-client):
+     * <pre>
+     *   { "id", "status": "LIVE"|"MATCHED"|"CANCELED"|...,
+     *     "side": "BUY"|"SELL", "price", "original_size", "size_matched" }
+     * </pre>
+     * Each id that resolves yields an {@link org.knowm.xchange.dto.trade.LimitOrder}
+     * with status, cumulative filled, and the average fill price (or the limit
+     * price for still-open orders).
+     */
     @Override
     public Collection<Order> getOrder(String... orderIds) throws IOException {
-        throw new UnsupportedOperationException("Not implemented yet");
+        Credentials creds;
+        try {
+            creds = readCredentials();
+        } catch (Exception e) {
+            throw new IOException("Polymarket credentials missing: " + e.getMessage(), e);
+        }
+        java.util.List<Order> out = new java.util.ArrayList<>();
+        for (String orderId : orderIds) {
+            try {
+                Order o = fetchOrder(orderId, creds);
+                if (o != null) out.add(o);
+            } catch (Exception e) {
+                // Skip individual failures.
+            }
+        }
+        return out;
+    }
+
+    private LimitOrder fetchOrder(String orderId, Credentials creds) throws IOException {
+        String path = "/data/order";
+        String query = "?id=" + orderId;
+        long timestamp = System.currentTimeMillis() / 1000L;
+        String hmacSig = PolymarketAccountService.buildPolyHmacSignature(
+                creds.secret, timestamp, "GET", path + query, "");
+
+        Request req = new Request.Builder()
+                .url(POLYMARKET_CLOB_HOST + path + query)
+                .get()
+                .header("POLY_ADDRESS", creds.address)
+                .header("POLY_API_KEY", creds.apiKey)
+                .header("POLY_PASSPHRASE", creds.passphrase)
+                .header("POLY_TIMESTAMP", String.valueOf(timestamp))
+                .header("POLY_SIGNATURE", hmacSig)
+                .build();
+
+        try (Response response = client.newCall(req).execute()) {
+            String body = response.body() != null ? response.body().string() : "";
+            if (!response.isSuccessful()) {
+                throw new IOException("Polymarket getOrder failed HTTP " + response.code() + ": " + body);
+            }
+            JsonNode node = mapper.readTree(body);
+            // Some Polymarket responses wrap the order under "data" or return it directly.
+            JsonNode order = node.has("id") ? node : node.path("data");
+            if (order.isMissingNode() || !order.has("status")) {
+                return null;
+            }
+            String status = order.path("status").asText("").toUpperCase(java.util.Locale.ROOT);
+            Order.OrderStatus xchangeStatus;
+            switch (status) {
+                case "MATCHED":
+                case "FILLED":   xchangeStatus = Order.OrderStatus.FILLED; break;
+                case "LIVE":
+                case "OPEN":     xchangeStatus = Order.OrderStatus.OPEN; break;
+                case "CANCELED":
+                case "CANCELLED":xchangeStatus = Order.OrderStatus.CANCELED; break;
+                case "REJECTED": xchangeStatus = Order.OrderStatus.REJECTED; break;
+                default:         xchangeStatus = Order.OrderStatus.UNKNOWN; break;
+            }
+            boolean isBuy = "BUY".equalsIgnoreCase(order.path("side").asText("BUY"));
+            BigDecimal price = order.has("price") ? new BigDecimal(order.path("price").asText("0")) : BigDecimal.ZERO;
+            BigDecimal original = order.has("original_size") ? new BigDecimal(order.path("original_size").asText("0")) : BigDecimal.ONE;
+            BigDecimal matched = order.has("size_matched") ? new BigDecimal(order.path("size_matched").asText("0")) : BigDecimal.ZERO;
+
+            return new LimitOrder.Builder(isBuy ? OrderType.BID : OrderType.ASK,
+                    new org.knowm.xchange.currency.CurrencyPair("YES", "USDC"))
+                    .id(orderId)
+                    .originalAmount(original)
+                    .cumulativeAmount(matched)
+                    .averagePrice(price)
+                    .limitPrice(price)
+                    .orderStatus(xchangeStatus)
+                    .timestamp(new java.util.Date())
+                    .build();
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -280,18 +372,21 @@ public class PolymarketTradeService implements TradeService {
 
     @SuppressWarnings("unchecked")
     private String lookupTokenId(LimitOrder lo) throws IOException {
-        Object raw = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("token_ids");
-        if (!(raw instanceof Map)) {
-            throw new IOException("Polymarket placeLimitOrder requires token_ids spec parameter (Map<String,String>); none configured");
-        }
-        Map<String, String> tokenIds = (Map<String, String>) raw;
         String pairKey = lo.getInstrument().toString();
-        String tokenId = tokenIds.get(pairKey);
-        if (tokenId == null || tokenId.isBlank()) {
-            throw new IOException("No tokenId mapping for pair " + pairKey
-                    + ". Add trader.markets.polymarket.token." + pairKey + "=<tokenId>.");
+        // 1) Operator override via the static token_ids spec map wins. Useful for
+        //    testing against a fixed market or when gamma-api is down.
+        Object raw = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("token_ids");
+        if (raw instanceof Map) {
+            Map<String, String> tokenIds = (Map<String, String>) raw;
+            String fromMap = tokenIds.get(pairKey);
+            if (fromMap != null && !fromMap.isBlank()) return fromMap;
         }
-        return tokenId;
+        // 2) Otherwise dynamically resolve via gamma-api. The resolver caches
+        //    within a window so we don't spam the endpoint on a hot signal.
+        String resolved = tokenResolver.resolveTokenId(pairKey, System.currentTimeMillis() / 1000L);
+        if (resolved != null && !resolved.isBlank()) return resolved;
+        throw new IOException("No tokenId for pair " + pairKey
+                + " — neither token_ids override nor gamma-api lookup yielded a value.");
     }
 
     private Credentials readCredentials() {

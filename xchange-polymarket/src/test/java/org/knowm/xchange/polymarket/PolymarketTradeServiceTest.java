@@ -151,6 +151,14 @@ class PolymarketTradeServiceTest {
         ExchangeSpecification spec = exchange.getExchangeSpecification();
         spec.setExchangeSpecificParametersItem("token_ids", new java.util.HashMap<String, String>());
 
+        // Stub the dynamic resolver to return null so we hit the IOException
+        // path even with an empty static map.
+        org.knowm.xchange.polymarket.clob.PolymarketTokenResolver stubResolver =
+                mock(org.knowm.xchange.polymarket.clob.PolymarketTokenResolver.class);
+        when(stubResolver.resolveTokenId(any(String.class), org.mockito.ArgumentMatchers.anyLong()))
+                .thenReturn(null);
+        tradeService.setTokenResolver(stubResolver);
+
         LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
                 .originalAmount(new BigDecimal("1"))
                 .limitPrice(new BigDecimal("0.5"))
@@ -158,6 +166,78 @@ class PolymarketTradeServiceTest {
 
         org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
                 () -> tradeService.placeLimitOrder(order));
+    }
+
+    @Test
+    void placeLimitOrder_fallsBackToDynamicResolverWhenNoStaticMap() throws IOException {
+        ExchangeSpecification spec = exchange.getExchangeSpecification();
+        spec.setExchangeSpecificParametersItem("token_ids", new java.util.HashMap<String, String>());
+
+        String dynamicToken = "99999999999999999999999999999999999999999999999999999999999999999999999";
+        org.knowm.xchange.polymarket.clob.PolymarketTokenResolver stubResolver =
+                mock(org.knowm.xchange.polymarket.clob.PolymarketTokenResolver.class);
+        when(stubResolver.resolveTokenId(any(String.class), org.mockito.ArgumentMatchers.anyLong()))
+                .thenReturn(dynamicToken);
+        tradeService.setTokenResolver(stubResolver);
+
+        Response ok = jsonResponse(200, "{\"orderID\":\"x\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1"))
+                .limitPrice(new BigDecimal("0.5"))
+                .build();
+        tradeService.placeLimitOrder(order);
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        okio.Buffer buf = new okio.Buffer();
+        cap.getValue().body().writeTo(buf);
+        JsonNode root = mapper.readTree(buf.readUtf8());
+        assertThat(root.path("order").path("tokenId").asText()).isEqualTo(dynamicToken);
+    }
+
+    @Test
+    void getOrder_filled_returnsFilledStatusAndSize() throws IOException {
+        Response ok = jsonResponse(200,
+                "{\"id\":\"0xabc\",\"status\":\"MATCHED\",\"side\":\"BUY\"," +
+                        "\"price\":\"0.55\",\"original_size\":\"10\",\"size_matched\":\"10\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("0xabc");
+        assertThat(orders).hasSize(1);
+        org.knowm.xchange.dto.Order o = orders.iterator().next();
+        assertThat(o.getStatus()).isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.FILLED);
+        assertThat(o.getId()).isEqualTo("0xabc");
+        assertThat(o.getCumulativeAmount()).isEqualByComparingTo(new BigDecimal("10"));
+        assertThat(o.getAveragePrice()).isEqualByComparingTo(new BigDecimal("0.55"));
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        Request req = cap.getValue();
+        assertThat(req.method()).isEqualTo("GET");
+        assertThat(req.url().toString()).contains("/data/order?id=0xabc");
+        assertThat(req.header("POLY_SIGNATURE")).isNotBlank();
+    }
+
+    @Test
+    void getOrder_live_returnsOpenStatus() throws IOException {
+        Response ok = jsonResponse(200,
+                "{\"id\":\"0xdef\",\"status\":\"LIVE\",\"side\":\"SELL\"," +
+                        "\"price\":\"0.42\",\"original_size\":\"7\",\"size_matched\":\"0\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("0xdef");
+        assertThat(orders.iterator().next().getStatus())
+                .isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.OPEN);
+    }
+
+    @Test
+    void getOrder_httpFailure_skipsId() throws IOException {
+        Response failed = jsonResponse(500, "boom");
+        when(mockCall.execute()).thenReturn(failed);
+        java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("0xbad");
+        assertThat(orders).isEmpty();
     }
 
     @Test
