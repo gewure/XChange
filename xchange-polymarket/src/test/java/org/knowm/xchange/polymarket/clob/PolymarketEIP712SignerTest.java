@@ -103,4 +103,43 @@ class PolymarketEIP712SignerTest {
         String recoveredAddress = "0x" + org.web3j.crypto.Keys.getAddress(recoveredKey);
         assertThat(recoveredAddress).isEqualToIgnoringCase(expectedAddress);
     }
+
+    @Test
+    void polyProxySignature_makerDiffersFromSignerButRecoversSignerKey() throws Exception {
+        // For POLY_PROXY orders the on-chain `maker` is the proxy contract, but
+        // the signature comes from the EOA private key.
+        BigInteger privKey = new BigInteger(
+                "4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0", 16);
+        ECKeyPair keyPair = ECKeyPair.create(privKey);
+        String eoa = "0x" + org.web3j.crypto.Keys.getAddress(keyPair);
+        String proxy = "0xDEADBEEF00000000000000000000000000000042";
+
+        PolymarketOrder order = PolymarketOrder.builder()
+                .salt(BigInteger.valueOf(7L))
+                .maker(proxy)
+                .signer(eoa)
+                .taker("0x0000000000000000000000000000000000000000")
+                .tokenId(BigInteger.valueOf(123L))
+                .makerAmount(BigInteger.valueOf(1_000_000L))
+                .takerAmount(BigInteger.valueOf(2_000_000L))
+                .expiration(BigInteger.ZERO)
+                .nonce(BigInteger.ZERO)
+                .feeRateBps(BigInteger.ZERO)
+                .side(PolymarketOrder.Side.SELL)
+                .signatureType(PolymarketOrder.SignatureType.POLY_PROXY)
+                .build();
+
+        byte[] digest = PolymarketEIP712Signer.eip712Digest(PolymarketDomain.polygonCtfExchange(), order);
+        byte[] signature = PolymarketEIP712Signer.sign(PolymarketDomain.polygonCtfExchange(), order, keyPair);
+
+        Sign.SignatureData sigData = new Sign.SignatureData(
+                signature[64],
+                java.util.Arrays.copyOfRange(signature, 0, 32),
+                java.util.Arrays.copyOfRange(signature, 32, 64));
+        BigInteger recoveredKey = Sign.signedMessageHashToKey(digest, sigData);
+        String recoveredAddress = "0x" + org.web3j.crypto.Keys.getAddress(recoveredKey);
+        // Recovers the EOA, NOT the proxy — exactly what the on-chain CTF Exchange checks.
+        assertThat(recoveredAddress).isEqualToIgnoringCase(eoa);
+        assertThat(recoveredAddress).isNotEqualToIgnoringCase(proxy);
+    }
 }
