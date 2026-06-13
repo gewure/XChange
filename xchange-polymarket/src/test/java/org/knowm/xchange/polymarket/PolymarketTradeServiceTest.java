@@ -1,47 +1,203 @@
 package org.knowm.xchange.polymarket;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import okhttp3.Call;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.knowm.xchange.Exchange;
+import org.knowm.xchange.ExchangeSpecification;
 import org.knowm.xchange.currency.CurrencyPair;
 import org.knowm.xchange.dto.Order.OrderType;
 import org.knowm.xchange.dto.trade.LimitOrder;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
-public class PolymarketTradeServiceTest {
+/**
+ * End-to-end test for the Polymarket signed-order place + cancel flow.
+ *
+ * The OkHttpClient is mocked so the suite stays offline. We verify the
+ * request shape (URL, headers, body fields) rather than a fixed signature
+ * fixture — the signer is covered by
+ * {@link org.knowm.xchange.polymarket.clob.PolymarketEIP712SignerTest}.
+ */
+class PolymarketTradeServiceTest {
 
-  private Exchange exchange;
-  private Polymarket polymarket;
-  private PolymarketTradeService tradeService;
+    private static final String ADDRESS = "0xCAFEBABE00000000000000000000000000000001";
+    private static final String API_KEY = "5e29b7d3-8a4d-4f4d-9b8a-1e2f3a4b5c6d";
+    private static final String API_SECRET = "MTIzNDU2Nzg5MGFiY2RlZjEyMzQ1Njc4OTBhYmNkZWY=";
+    private static final String PASSPHRASE = "test-passphrase";
+    private static final String SIGNING_KEY = "0x4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0";
+    private static final String TOKEN_ID =
+            "21742635242834006530489945200236402324908953931649808801550993071375924765352";
 
-  @BeforeEach
-  void setUp() {
-    exchange = mock(Exchange.class);
-    polymarket = mock(Polymarket.class);
-    tradeService = new PolymarketTradeService(exchange, polymarket);
-  }
+    private PolymarketExchange exchange;
+    private PolymarketTradeService tradeService;
+    private OkHttpClient mockClient;
+    private Call mockCall;
+    private final ObjectMapper mapper = new ObjectMapper();
 
-  @Test
-  void testPlaceLimitOrder_delegatesToPolymarketApi() throws Exception {
-    // Arrange
-    CurrencyPair pair = new CurrencyPair("BTC", "USDC");
-    LimitOrder order = new LimitOrder.Builder(OrderType.BID, pair)
-        .originalAmount(BigDecimal.valueOf(100))
-        .limitPrice(BigDecimal.valueOf(0.52))
-        .build();
+    @BeforeEach
+    void setUp() throws Exception {
+        exchange = new PolymarketExchange();
+        ExchangeSpecification spec = exchange.getDefaultExchangeSpecification();
+        spec.setUserName(ADDRESS);
+        spec.setApiKey(API_KEY);
+        spec.setSecretKey(API_SECRET);
+        spec.setExchangeSpecificParametersItem("passphrase", PASSPHRASE);
+        spec.setExchangeSpecificParametersItem("address", ADDRESS);
+        spec.setExchangeSpecificParametersItem("signing_key", SIGNING_KEY);
+        spec.setExchangeSpecificParametersItem("signature_type", "0");
+        java.util.Map<String, String> tokenIds = new java.util.HashMap<>();
+        tokenIds.put("BTC-5M-UP/USDC", TOKEN_ID);
+        spec.setExchangeSpecificParametersItem("token_ids", tokenIds);
+        exchange.applySpecification(spec);
 
-    when(polymarket.postOrder(any())).thenReturn("order-id-998877");
+        tradeService = (PolymarketTradeService) exchange.getTradeService();
 
-    // Act
-    String orderId = tradeService.placeLimitOrder(order);
+        mockClient = mock(OkHttpClient.class);
+        mockCall = mock(Call.class);
+        injectHttpClient(tradeService, mockClient);
+        when(mockClient.newCall(any(Request.class))).thenReturn(mockCall);
+    }
 
-    // Assert
-    assertThat(orderId).isEqualTo("order-id-998877");
-    verify(polymarket).postOrder(order);
-  }
+    @Test
+    void placeLimitOrder_buildsSignedOrderAndPostsToClob() throws IOException {
+        Response ok = jsonResponse(200, "{\"success\":true,\"orderID\":\"0x1234abcd\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("10"))
+                .limitPrice(new BigDecimal("0.42"))
+                .build();
+
+        String orderId = tradeService.placeLimitOrder(order);
+        assertThat(orderId).isEqualTo("0x1234abcd");
+
+        org.mockito.ArgumentCaptor<Request> requestCaptor = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient, times(1)).newCall(requestCaptor.capture());
+        Request req = requestCaptor.getValue();
+
+        assertThat(req.method()).isEqualTo("POST");
+        assertThat(req.url().toString()).isEqualTo("https://clob.polymarket.com/order");
+        assertThat(req.header("POLY_ADDRESS")).isEqualTo(ADDRESS);
+        assertThat(req.header("POLY_API_KEY")).isEqualTo(API_KEY);
+        assertThat(req.header("POLY_PASSPHRASE")).isEqualTo(PASSPHRASE);
+        assertThat(req.header("POLY_SIGNATURE")).isNotBlank();
+        assertThat(req.header("POLY_TIMESTAMP")).isNotBlank();
+        assertThat(req.header("Content-Type")).contains("application/json");
+
+        okio.Buffer buf = new okio.Buffer();
+        req.body().writeTo(buf);
+        String bodyJson = buf.readUtf8();
+        JsonNode root = mapper.readTree(bodyJson);
+        JsonNode signed = root.path("order");
+
+        assertThat(signed.path("maker").asText()).isEqualToIgnoringCase(ADDRESS);
+        assertThat(signed.path("signer").asText()).isEqualToIgnoringCase(ADDRESS);
+        assertThat(signed.path("taker").asText()).isEqualTo("0x0000000000000000000000000000000000000000");
+        assertThat(signed.path("tokenId").asText()).isEqualTo(TOKEN_ID);
+        // 10 contracts × 0.42 USDC = 4.20 USDC = 4_200_000 (6-decimal scale)
+        assertThat(signed.path("makerAmount").asText()).isEqualTo("4200000");
+        assertThat(signed.path("takerAmount").asText()).isEqualTo("10000000");
+        assertThat(signed.path("side").asInt()).isEqualTo(0); // BUY
+        assertThat(signed.path("signatureType").asInt()).isEqualTo(0); // EOA
+        String sig = signed.path("signature").asText();
+        assertThat(sig).startsWith("0x");
+        assertThat(sig.length()).isEqualTo(2 + 130); // 65 bytes × 2 hex chars + 0x
+        assertThat(root.path("owner").asText()).isEqualTo(API_KEY);
+        assertThat(root.path("orderType").asText()).isEqualTo("GTC");
+    }
+
+    @Test
+    void placeLimitOrder_sellSideEncodesSideOne() throws IOException {
+        Response ok = jsonResponse(200, "{\"success\":true,\"orderID\":\"abc\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.ASK, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("7"))
+                .limitPrice(new BigDecimal("0.60"))
+                .build();
+
+        tradeService.placeLimitOrder(order);
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        okio.Buffer buf = new okio.Buffer();
+        cap.getValue().body().writeTo(buf);
+        JsonNode root = mapper.readTree(buf.readUtf8());
+        // SELL: makerAmount is contracts the maker sells; takerAmount is USDC they receive.
+        assertThat(root.path("order").path("makerAmount").asText()).isEqualTo("7000000");
+        assertThat(root.path("order").path("takerAmount").asText()).isEqualTo("4200000");
+        assertThat(root.path("order").path("side").asInt()).isEqualTo(1);
+    }
+
+    @Test
+    void placeLimitOrder_missingTokenId_throws() {
+        ExchangeSpecification spec = exchange.getExchangeSpecification();
+        spec.setExchangeSpecificParametersItem("token_ids", new java.util.HashMap<String, String>());
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1"))
+                .limitPrice(new BigDecimal("0.5"))
+                .build();
+
+        org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> tradeService.placeLimitOrder(order));
+    }
+
+    @Test
+    void cancelOrder_postsDeleteWithHmacHeaders() throws IOException {
+        Response ok = jsonResponse(200, "{\"canceled\":[\"0xabc123\"]}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        boolean result = tradeService.cancelOrder("0xabc123");
+        assertThat(result).isTrue();
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        Request req = cap.getValue();
+        assertThat(req.method()).isEqualTo("DELETE");
+        assertThat(req.url().toString()).isEqualTo("https://clob.polymarket.com/order");
+        assertThat(req.header("POLY_ADDRESS")).isEqualTo(ADDRESS);
+        assertThat(req.header("POLY_API_KEY")).isEqualTo(API_KEY);
+        assertThat(req.header("POLY_PASSPHRASE")).isEqualTo(PASSPHRASE);
+        assertThat(req.header("POLY_SIGNATURE")).isNotBlank();
+        assertThat(req.header("POLY_TIMESTAMP")).isNotBlank();
+
+        okio.Buffer buf = new okio.Buffer();
+        req.body().writeTo(buf);
+        JsonNode root = mapper.readTree(buf.readUtf8());
+        assertThat(root.path("orderID").asText()).isEqualTo("0xabc123");
+    }
+
+    private static Response jsonResponse(int code, String body) {
+        return new Response.Builder()
+                .request(new Request.Builder().url("https://clob.polymarket.com/order").build())
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("ok")
+                .body(ResponseBody.create(body, MediaType.get("application/json")))
+                .build();
+    }
+
+    private static void injectHttpClient(PolymarketTradeService svc, OkHttpClient client) throws Exception {
+        Field f = PolymarketTradeService.class.getDeclaredField("client");
+        f.setAccessible(true);
+        f.set(svc, client);
+    }
 }
