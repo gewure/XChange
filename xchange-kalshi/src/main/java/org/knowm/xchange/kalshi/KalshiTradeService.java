@@ -79,9 +79,13 @@ public class KalshiTradeService implements TradeService {
     String action = limitOrder.getType() == OrderType.BID ? "buy" : "sell";
 
     BigDecimal limitPrice = limitOrder.getLimitPrice();
-    // For a NO-side order the limit price is the NO leg's price; yes_price is
-    // its complement. For a YES-side order the opposite holds.
-    int sideCents = limitPrice.multiply(BigDecimal.valueOf(100)).intValue();
+    // Kalshi prices the YES and NO legs in integer cents (1¢ = 0.01). Round
+    // HALF_UP rather than truncate — `intValue()` alone would silently floor
+    // 0.555 → 55¢ and lose 0.5¢ of operator intent. Also clamp to [1, 99] so
+    // an out-of-range limit doesn't generate a 0 or 100 cent (degenerate) order.
+    int sideCents = limitPrice.multiply(BigDecimal.valueOf(100))
+            .setScale(0, java.math.RoundingMode.HALF_UP).intValue();
+    sideCents = Math.max(1, Math.min(99, sideCents));
     int yesPriceCents = isDown ? (100 - sideCents) : sideCents;
     int noPriceCents = 100 - yesPriceCents;
 

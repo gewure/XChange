@@ -226,6 +226,68 @@ public class KalshiTradeServiceTest {
   }
 
   @Test
+  void placeLimitOrder_subCentLimit_roundsHalfUpToInteger() throws Exception {
+    java.util.Map<String, String> tickerMap = new java.util.HashMap<>();
+    tickerMap.put("BTC-5M-UP", "BTC-13JUN26-T60000");
+    exchange.getExchangeSpecification().setExchangeSpecificParametersItem("kalshi_tickers", tickerMap);
+
+    CurrencyPair pair = new CurrencyPair("BTC-5M-UP", "USD");
+    // 0.555 → 55.5¢ → HALF_UP → 56¢. Pre-fix the .intValue() floor would have
+    // sent 55¢ and lost 0.5¢ of operator intent on every order with a 4th-digit
+    // price.
+    LimitOrder order = new LimitOrder.Builder(OrderType.BID, pair)
+        .originalAmount(BigDecimal.valueOf(10))
+        .limitPrice(new BigDecimal("0.555"))
+        .build();
+
+    mockResponseBody = ResponseBody.create("{\"order\":{\"order_id\":\"ord-r\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    tradeService.placeLimitOrder(order);
+
+    ArgumentCaptor<Request> cap = ArgumentCaptor.forClass(Request.class);
+    verify(mockClient).newCall(cap.capture());
+    okio.Buffer buf = new okio.Buffer();
+    cap.getValue().body().writeTo(buf);
+    String body = buf.readUtf8();
+    assertThat(body).contains("\"yes_price\":56");
+    assertThat(body).contains("\"no_price\":44");
+  }
+
+  @Test
+  void placeLimitOrder_outOfRangePrice_clampsToValidCentsRange() throws Exception {
+    java.util.Map<String, String> tickerMap = new java.util.HashMap<>();
+    tickerMap.put("BTC-5M-UP", "BTC-13JUN26-T60000");
+    exchange.getExchangeSpecification().setExchangeSpecificParametersItem("kalshi_tickers", tickerMap);
+
+    // Pathological input — operator code somewhere produced a price >1.0.
+    // We clamp to 99¢ rather than emit a 100¢ order which Kalshi would reject.
+    CurrencyPair pair = new CurrencyPair("BTC-5M-UP", "USD");
+    LimitOrder order = new LimitOrder.Builder(OrderType.BID, pair)
+        .originalAmount(BigDecimal.valueOf(1))
+        .limitPrice(new BigDecimal("1.5"))
+        .build();
+    mockResponseBody = ResponseBody.create("{\"order\":{\"order_id\":\"x\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder().request(dummyRequest).protocol(Protocol.HTTP_1_1)
+        .code(200).message("OK").body(mockResponseBody).build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    tradeService.placeLimitOrder(order);
+
+    ArgumentCaptor<Request> cap = ArgumentCaptor.forClass(Request.class);
+    verify(mockClient).newCall(cap.capture());
+    okio.Buffer buf = new okio.Buffer();
+    cap.getValue().body().writeTo(buf);
+    String body = buf.readUtf8();
+    assertThat(body).contains("\"yes_price\":99");
+    assertThat(body).contains("\"no_price\":1");
+  }
+
+  @Test
   void getOrder_executedYes_returnsFilledStatusAndFillPrice() throws Exception {
     mockResponseBody = ResponseBody.create(
         "{\"order\":{\"order_id\":\"ord-x\",\"status\":\"executed\",\"side\":\"yes\"," +

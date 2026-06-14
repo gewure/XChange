@@ -341,7 +341,10 @@ public class PolymarketTradeService implements TradeService {
             throw new IllegalArgumentException("LimitOrder must have a limit price and original amount");
         }
         // Polymarket uses 6-decimal scaling for both USDC and outcome contracts.
-        BigInteger contractsScaled = size.movePointRight(CONTRACT_DECIMALS).toBigInteger();
+        // setScale(HALF_UP) applies before the move so fractional precision below
+        // the grid is rounded rather than silently truncated by toBigInteger().
+        BigInteger contractsScaled = size.setScale(CONTRACT_DECIMALS, RoundingMode.HALF_UP)
+                .movePointRight(CONTRACT_DECIMALS).toBigInteger();
         BigInteger usdcScaled = price.multiply(size).setScale(USDC_DECIMALS, RoundingMode.HALF_UP)
                 .movePointRight(USDC_DECIMALS).toBigInteger();
 
@@ -415,11 +418,27 @@ public class PolymarketTradeService implements TradeService {
         if (key == null || key.isBlank()) {
             throw new IOException("Polymarket placeLimitOrder requires signing_key spec parameter (hex-encoded EOA private key)");
         }
+        ECKeyPair pair;
         try {
-            return ECKeyPair.create(Numeric.toBigInt(key));
+            pair = ECKeyPair.create(Numeric.toBigInt(key));
         } catch (Exception e) {
             throw new IOException("Failed to parse Polymarket signing key: " + e.getMessage(), e);
         }
+        // Verify the key derives to the configured signer address. Mismatches are
+        // catastrophic (every order would be rejected by the CTF Exchange's
+        // recover() check) and should fail loudly at place time, not silently
+        // 401 at the venue. Skipped only for POLY_PROXY/POLY_GNOSIS_SAFE where
+        // the maker is a contract address; signer must still match the EOA but
+        // we keep that requirement explicit on the caller.
+        if (creds.signatureType == PolymarketOrder.SignatureType.EOA && creds.address != null) {
+            String derived = "0x" + org.web3j.crypto.Keys.getAddress(pair);
+            if (!derived.equalsIgnoreCase(creds.address)) {
+                throw new IOException("Polymarket signing_key derives to " + derived
+                        + " but configured address is " + creds.address
+                        + " — every signed order would be rejected by the venue. Check POLYMARKET_ADDRESS / POLYMARKET_SIGNING_KEY.");
+            }
+        }
+        return pair;
     }
 
     private static final class Credentials {

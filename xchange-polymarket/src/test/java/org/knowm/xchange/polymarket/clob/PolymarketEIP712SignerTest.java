@@ -58,6 +58,88 @@ class PolymarketEIP712SignerTest {
         assertThat(polygon.chainId()).isEqualTo(137L);
     }
 
+    /**
+     * Vendor-independent fixture: rebuild the domain separator from primitives
+     * exactly per EIP-712 spec and assert the production implementation matches.
+     * Catches regressions where someone "optimises" the encoder and accidentally
+     * shuffles word order, drops a hash, or pads an address wrong.
+     */
+    @Test
+    void domainSeparator_matchesIndependentlyDerivedFixture() {
+        PolymarketDomain polygon = PolymarketDomain.polygonCtfExchange();
+        byte[] nameHash = Hash.sha3(polygon.name().getBytes());
+        byte[] versionHash = Hash.sha3(polygon.version().getBytes());
+        byte[] chainIdWord = pad32(BigInteger.valueOf(polygon.chainId()));
+        byte[] addrWord = padAddress(polygon.verifyingContract());
+
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try {
+            buf.write(Hash.sha3(DOMAIN_TYPE.getBytes()));
+            buf.write(nameHash);
+            buf.write(versionHash);
+            buf.write(chainIdWord);
+            buf.write(addrWord);
+        } catch (Exception e) { throw new RuntimeException(e); }
+        byte[] expected = Hash.sha3(buf.toByteArray());
+
+        assertThat(PolymarketEIP712Signer.domainSeparator(polygon)).isEqualTo(expected);
+    }
+
+    @Test
+    void structHash_matchesIndependentlyDerivedFixture() {
+        PolymarketOrder order = PolymarketOrder.builder()
+                .salt(BigInteger.valueOf(0x12345L))
+                .maker("0x1111111111111111111111111111111111111111")
+                .signer("0x2222222222222222222222222222222222222222")
+                .taker("0x0000000000000000000000000000000000000000")
+                .tokenId(BigInteger.TEN.pow(70).add(BigInteger.valueOf(7)))   // very large uint256
+                .makerAmount(BigInteger.valueOf(4_200_000L))
+                .takerAmount(BigInteger.valueOf(10_000_000L))
+                .expiration(BigInteger.ZERO)
+                .nonce(BigInteger.ONE)
+                .feeRateBps(BigInteger.ZERO)
+                .side(PolymarketOrder.Side.BUY)
+                .signatureType(PolymarketOrder.SignatureType.EOA)
+                .build();
+
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try {
+            buf.write(Hash.sha3(ORDER_TYPE.getBytes()));
+            buf.write(pad32(order.salt()));
+            buf.write(padAddress(order.maker()));
+            buf.write(padAddress(order.signer()));
+            buf.write(padAddress(order.taker()));
+            buf.write(pad32(order.tokenId()));
+            buf.write(pad32(order.makerAmount()));
+            buf.write(pad32(order.takerAmount()));
+            buf.write(pad32(order.expiration()));
+            buf.write(pad32(order.nonce()));
+            buf.write(pad32(order.feeRateBps()));
+            buf.write(pad32(BigInteger.ZERO));   // side BUY = 0
+            buf.write(pad32(BigInteger.ZERO));   // signatureType EOA = 0
+        } catch (Exception e) { throw new RuntimeException(e); }
+        byte[] expected = Hash.sha3(buf.toByteArray());
+
+        assertThat(PolymarketEIP712Signer.structHash(order)).isEqualTo(expected);
+    }
+
+    private static byte[] pad32(BigInteger v) {
+        byte[] full = new byte[32];
+        byte[] raw = v.toByteArray();
+        int start = (raw.length > 32 && raw[0] == 0) ? 1 : 0;
+        int len = Math.min(32, raw.length - start);
+        System.arraycopy(raw, raw.length - len, full, 32 - len, len);
+        return full;
+    }
+
+    private static byte[] padAddress(String hex) {
+        String clean = hex.startsWith("0x") ? hex.substring(2) : hex;
+        byte[] addr = Numeric.hexStringToByteArray(clean);
+        byte[] full = new byte[32];
+        System.arraycopy(addr, 0, full, 32 - 20, 20);
+        return full;
+    }
+
     @Test
     void signatureRoundtrip_recoversSignerAddress() throws Exception {
         // Deterministic key for the test

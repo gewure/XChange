@@ -37,11 +37,14 @@ import static org.mockito.Mockito.when;
  */
 class PolymarketTradeServiceTest {
 
-    private static final String ADDRESS = "0xCAFEBABE00000000000000000000000000000001";
+    // Signing key + address pair must be self-consistent — the new pre-place
+    // check rejects any combination where the key doesn't derive to the address.
+    // ECKeyPair.create(SIGNING_KEY) yields exactly the address below.
+    private static final String SIGNING_KEY = "0x4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0";
+    private static final String ADDRESS = "0x29c76e6ad8f28bb1004902578fb108c507be341b";
     private static final String API_KEY = "5e29b7d3-8a4d-4f4d-9b8a-1e2f3a4b5c6d";
     private static final String API_SECRET = "MTIzNDU2Nzg5MGFiY2RlZjEyMzQ1Njc4OTBhYmNkZWY=";
     private static final String PASSPHRASE = "test-passphrase";
-    private static final String SIGNING_KEY = "0x4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0";
     private static final String TOKEN_ID =
             "21742635242834006530489945200236402324908953931649808801550993071375924765352";
 
@@ -124,6 +127,48 @@ class PolymarketTradeServiceTest {
     }
 
     @Test
+    void placeLimitOrder_subCentPrice_roundsHalfUpToSixDecimals() throws IOException {
+        Response ok = jsonResponse(200, "{\"orderID\":\"x\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        // 10 × 0.4255 = 4.255 USDC. At 6 decimals: 4_255_000.
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("10"))
+                .limitPrice(new BigDecimal("0.4255"))
+                .build();
+        tradeService.placeLimitOrder(order);
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        okio.Buffer buf = new okio.Buffer();
+        cap.getValue().body().writeTo(buf);
+        JsonNode root = mapper.readTree(buf.readUtf8());
+        assertThat(root.path("order").path("makerAmount").asText()).isEqualTo("4255000");
+        assertThat(root.path("order").path("takerAmount").asText()).isEqualTo("10000000");
+    }
+
+    @Test
+    void placeLimitOrder_fractionalContractSize_roundsHalfUpInsteadOfTruncating() throws IOException {
+        Response ok = jsonResponse(200, "{\"orderID\":\"x\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        // 7.1234567 contracts at 0.50: contract precision capped at 6 decimals,
+        // so 7.1234567 → 7.123457 → 7_123_457 (HALF_UP), NOT 7_123_456 (truncated).
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("7.1234567"))
+                .limitPrice(new BigDecimal("0.50"))
+                .build();
+        tradeService.placeLimitOrder(order);
+
+        org.mockito.ArgumentCaptor<Request> cap = org.mockito.ArgumentCaptor.forClass(Request.class);
+        verify(mockClient).newCall(cap.capture());
+        okio.Buffer buf = new okio.Buffer();
+        cap.getValue().body().writeTo(buf);
+        JsonNode root = mapper.readTree(buf.readUtf8());
+        assertThat(root.path("order").path("takerAmount").asText()).isEqualTo("7123457");
+    }
+
+    @Test
     void placeLimitOrder_sellSideEncodesSideOne() throws IOException {
         Response ok = jsonResponse(200, "{\"success\":true,\"orderID\":\"abc\"}");
         when(mockCall.execute()).thenReturn(ok);
@@ -144,6 +189,53 @@ class PolymarketTradeServiceTest {
         assertThat(root.path("order").path("makerAmount").asText()).isEqualTo("7000000");
         assertThat(root.path("order").path("takerAmount").asText()).isEqualTo("4200000");
         assertThat(root.path("order").path("side").asInt()).isEqualTo(1);
+    }
+
+    @Test
+    void placeLimitOrder_signingKeyDoesNotMatchAddress_throwsImmediately() {
+        // Re-init with a signing key that derives to a DIFFERENT address from
+        // the configured POLYMARKET_ADDRESS — every signed order would be
+        // rejected by the venue, so fail loud at place time.
+        ExchangeSpecification spec = exchange.getExchangeSpecification();
+        // Address stays as CAFEBABE..., but signing key now derives to a
+        // completely different EOA. Pick a fresh deterministic key.
+        spec.setExchangeSpecificParametersItem("signing_key",
+                "0x1111111111111111111111111111111111111111111111111111111111111111");
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1"))
+                .limitPrice(new BigDecimal("0.5"))
+                .build();
+
+        IOException ex = org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> tradeService.placeLimitOrder(order));
+        assertThat(ex.getMessage()).contains("derives to").contains("configured address");
+    }
+
+    @Test
+    void placeLimitOrder_signingKeyEmpty_throws() {
+        ExchangeSpecification spec = exchange.getExchangeSpecification();
+        spec.setExchangeSpecificParametersItem("signing_key", "");
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1")).limitPrice(new BigDecimal("0.5")).build();
+
+        IOException ex = org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> tradeService.placeLimitOrder(order));
+        assertThat(ex.getMessage()).contains("signing_key");
+    }
+
+    @Test
+    void placeLimitOrder_signingKeyMalformedHex_throws() {
+        ExchangeSpecification spec = exchange.getExchangeSpecification();
+        spec.setExchangeSpecificParametersItem("signing_key", "0xnothex");
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1")).limitPrice(new BigDecimal("0.5")).build();
+
+        IOException ex = org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> tradeService.placeLimitOrder(order));
+        assertThat(ex.getMessage()).containsIgnoringCase("parse");
     }
 
     @Test
