@@ -105,8 +105,13 @@ public class PolymarketTradeService implements TradeService {
         byte[] signature = PolymarketEIP712Signer.sign(PolymarketDomain.polygonCtfExchange(), signed, signingKey);
         String signatureHex = Numeric.toHexString(signature);
 
+        // Wire encoding must match Polymarket's reference clients (py-clob-client /
+        // python-order-utils SignedOrder.dict()): salt is a JSON NUMBER, the uint256
+        // fields are decimal strings, side is the STRING "BUY"/"SELL" (the EIP-712
+        // struct keeps uint8 0/1 — only the JSON transport differs), signatureType
+        // is an integer and signature is the 0x-prefixed 65-byte hex signature.
         ObjectNode orderNode = mapper.createObjectNode();
-        orderNode.put("salt", signed.salt().toString());
+        orderNode.put("salt", signed.salt().longValueExact());
         orderNode.put("maker", signed.maker());
         orderNode.put("signer", signed.signer());
         orderNode.put("taker", signed.taker());
@@ -116,14 +121,17 @@ public class PolymarketTradeService implements TradeService {
         orderNode.put("expiration", signed.expiration().toString());
         orderNode.put("nonce", signed.nonce().toString());
         orderNode.put("feeRateBps", signed.feeRateBps().toString());
-        orderNode.put("side", signed.side() == PolymarketOrder.Side.BUY ? 0 : 1);
+        orderNode.put("side", signed.side().name());
         orderNode.put("signatureType", signed.signatureType().value());
         orderNode.put("signature", signatureHex);
 
+        // Top-level body per the reference order_to_json: order, owner (the API key),
+        // orderType, postOnly (always present, false for plain GTC orders).
         ObjectNode body = mapper.createObjectNode();
         body.set("order", orderNode);
         body.put("owner", creds.apiKey);
         body.put("orderType", "GTC");
+        body.put("postOnly", false);
 
         String bodyJson = mapper.writeValueAsString(body);
         String path = "/order";
@@ -149,6 +157,11 @@ public class PolymarketTradeService implements TradeService {
                         + response.code() + ": " + respBody);
             }
             JsonNode root = mapper.readTree(respBody);
+            // The venue can reply 200 with success=false; surface the error message.
+            if (root.path("success").isBoolean() && !root.path("success").asBoolean()) {
+                throw new IOException("Polymarket rejected the order: "
+                        + root.path("errorMsg").asText(respBody));
+            }
             // Polymarket has returned the order id under various keys across API
             // revisions; tolerate the common ones.
             for (String key : new String[]{"orderID", "order_id", "id"}) {
@@ -242,7 +255,7 @@ public class PolymarketTradeService implements TradeService {
 
     /**
      * Polymarket exposes order status via the data API under
-     * {@code GET /data/order?id=<orderID>}. Response shape (per Polymarket
+     * {@code GET /data/order/<orderID>}. Response shape (per Polymarket
      * py-clob-client):
      * <pre>
      *   { "id", "status": "LIVE"|"MATCHED"|"CANCELED"|...,
@@ -273,14 +286,15 @@ public class PolymarketTradeService implements TradeService {
     }
 
     private LimitOrder fetchOrder(String orderId, Credentials creds) throws IOException {
-        String path = "/data/order";
-        String query = "?id=" + orderId;
+        // py-clob-client: GET_ORDER = "/data/order/" + orderId — PATH-style, not a
+        // query parameter. The order id is part of the signed request path.
+        String path = "/data/order/" + orderId;
         long timestamp = System.currentTimeMillis() / 1000L;
         String hmacSig = PolymarketAccountService.buildPolyHmacSignature(
-                creds.secret, timestamp, "GET", path + query, "");
+                creds.secret, timestamp, "GET", path, "");
 
         Request req = new Request.Builder()
-                .url(POLYMARKET_CLOB_HOST + path + query)
+                .url(POLYMARKET_CLOB_HOST + path)
                 .get()
                 .header("POLY_ADDRESS", creds.address)
                 .header("POLY_API_KEY", creds.apiKey)
@@ -355,7 +369,9 @@ public class PolymarketTradeService implements TradeService {
         // Use the funder when configured (POLY_PROXY / POLY_GNOSIS_SAFE), else the EOA.
         String maker = creds.funder != null && !creds.funder.isEmpty() ? creds.funder : creds.address;
 
-        BigInteger salt = new BigInteger(96, random); // ~30 decimal digits — fits in uint256
+        // 63-bit random salt: the reference clients serialize salt as a JSON NUMBER,
+        // so keep it within a signed 64-bit integer (longValueExact at serialization).
+        BigInteger salt = BigInteger.valueOf(random.nextLong() & Long.MAX_VALUE);
 
         return PolymarketOrder.builder()
                 .salt(salt)

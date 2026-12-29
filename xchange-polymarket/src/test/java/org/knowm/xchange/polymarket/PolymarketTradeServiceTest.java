@@ -110,6 +110,25 @@ class PolymarketTradeServiceTest {
         JsonNode root = mapper.readTree(bodyJson);
         JsonNode signed = root.path("order");
 
+        // The HMAC header must sign exactly what was sent (timestamp + POST + /order
+        // + body) and must be URL-SAFE base64, per the reference clients.
+        String expectedHmac = PolymarketAccountService.buildPolyHmacSignature(
+                API_SECRET, Long.parseLong(req.header("POLY_TIMESTAMP")), "POST", "/order", bodyJson);
+        assertThat(req.header("POLY_SIGNATURE")).isEqualTo(expectedHmac);
+        assertThat(req.header("POLY_SIGNATURE")).matches("^[A-Za-z0-9_=-]+$"); // no '+' or '/'
+
+        // Top-level body keys must be exactly those of the reference order_to_json.
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        root.fieldNames().forEachRemaining(keys::add);
+        assertThat(keys).containsExactlyInAnyOrder("order", "owner", "orderType", "postOnly");
+        assertThat(root.path("postOnly").isBoolean()).isTrue();
+        assertThat(root.path("postOnly").asBoolean()).isFalse();
+
+        // salt is a JSON NUMBER (not a string) that fits a signed 64-bit integer.
+        assertThat(signed.path("salt").isIntegralNumber()).isTrue();
+        assertThat(signed.path("salt").canConvertToLong()).isTrue();
+        assertThat(signed.path("salt").asLong()).isNotNegative();
+
         assertThat(signed.path("maker").asText()).isEqualToIgnoringCase(ADDRESS);
         assertThat(signed.path("signer").asText()).isEqualToIgnoringCase(ADDRESS);
         assertThat(signed.path("taker").asText()).isEqualTo("0x0000000000000000000000000000000000000000");
@@ -117,7 +136,11 @@ class PolymarketTradeServiceTest {
         // 10 contracts × 0.42 USDC = 4.20 USDC = 4_200_000 (6-decimal scale)
         assertThat(signed.path("makerAmount").asText()).isEqualTo("4200000");
         assertThat(signed.path("takerAmount").asText()).isEqualTo("10000000");
-        assertThat(signed.path("side").asInt()).isEqualTo(0); // BUY
+        assertThat(signed.path("expiration").asText()).isEqualTo("0");
+        assertThat(signed.path("nonce").asText()).isEqualTo("0");
+        assertThat(signed.path("feeRateBps").asText()).isEqualTo("0");
+        assertThat(signed.path("side").isTextual()).isTrue();
+        assertThat(signed.path("side").asText()).isEqualTo("BUY");
         assertThat(signed.path("signatureType").asInt()).isEqualTo(0); // EOA
         String sig = signed.path("signature").asText();
         assertThat(sig).startsWith("0x");
@@ -188,7 +211,7 @@ class PolymarketTradeServiceTest {
         // SELL: makerAmount is contracts the maker sells; takerAmount is USDC they receive.
         assertThat(root.path("order").path("makerAmount").asText()).isEqualTo("7000000");
         assertThat(root.path("order").path("takerAmount").asText()).isEqualTo("4200000");
-        assertThat(root.path("order").path("side").asInt()).isEqualTo(1);
+        assertThat(root.path("order").path("side").asText()).isEqualTo("SELL");
     }
 
     @Test
@@ -308,8 +331,12 @@ class PolymarketTradeServiceTest {
         verify(mockClient).newCall(cap.capture());
         Request req = cap.getValue();
         assertThat(req.method()).isEqualTo("GET");
-        assertThat(req.url().toString()).contains("/data/order?id=0xabc");
-        assertThat(req.header("POLY_SIGNATURE")).isNotBlank();
+        // Path-style per py-clob-client (GET_ORDER = "/data/order/" + id), no ?id= query.
+        assertThat(req.url().toString()).isEqualTo("https://clob.polymarket.com/data/order/0xabc");
+        // The HMAC signs the full path including the order id, with no body.
+        String expectedHmac = PolymarketAccountService.buildPolyHmacSignature(
+                API_SECRET, Long.parseLong(req.header("POLY_TIMESTAMP")), "GET", "/data/order/0xabc", "");
+        assertThat(req.header("POLY_SIGNATURE")).isEqualTo(expectedHmac);
     }
 
     @Test
@@ -353,8 +380,27 @@ class PolymarketTradeServiceTest {
 
         okio.Buffer buf = new okio.Buffer();
         req.body().writeTo(buf);
-        JsonNode root = mapper.readTree(buf.readUtf8());
+        String bodyJson = buf.readUtf8();
+        JsonNode root = mapper.readTree(bodyJson);
         assertThat(root.path("orderID").asText()).isEqualTo("0xabc123");
+        String expectedHmac = PolymarketAccountService.buildPolyHmacSignature(
+                API_SECRET, Long.parseLong(req.header("POLY_TIMESTAMP")), "DELETE", "/order", bodyJson);
+        assertThat(req.header("POLY_SIGNATURE")).isEqualTo(expectedHmac);
+    }
+
+    @Test
+    void placeLimitOrder_venueReturns200WithSuccessFalse_throwsWithErrorMsg() throws IOException {
+        Response ok = jsonResponse(200, "{\"success\":false,\"errorMsg\":\"not enough balance\"}");
+        when(mockCall.execute()).thenReturn(ok);
+
+        LimitOrder order = new LimitOrder.Builder(OrderType.BID, new CurrencyPair("BTC-5M-UP", "USDC"))
+                .originalAmount(new BigDecimal("1"))
+                .limitPrice(new BigDecimal("0.5"))
+                .build();
+
+        IOException ex = org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                () -> tradeService.placeLimitOrder(order));
+        assertThat(ex.getMessage()).contains("not enough balance");
     }
 
     private static Response jsonResponse(int code, String body) {

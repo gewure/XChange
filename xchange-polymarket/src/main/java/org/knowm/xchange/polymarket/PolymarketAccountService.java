@@ -31,15 +31,23 @@ public class PolymarketAccountService implements AccountService {
     this.exchange = exchange;
   }
 
+  /**
+   * L2 HMAC per Polymarket's reference clients (py-clob-client signing/hmac.py):
+   * HMAC-SHA256 over {@code timestamp + method + requestPath + body}. The API secret is
+   * URL-SAFE base64 (decoded leniently: the standard alphabet is accepted too) and the
+   * signature is emitted as URL-SAFE base64 (padding kept). Note the reference signs the
+   * request PATH only — query strings are not part of the signed message.
+   */
   public static String buildPolyHmacSignature(String secret, long timestamp, String method, String requestPath, String body) {
     try {
       String message = timestamp + method + requestPath + (body != null ? body : "");
-      byte[] secretBytes = Base64.getDecoder().decode(secret);
+      byte[] secretBytes = Base64.getUrlDecoder()
+          .decode(secret.trim().replace('+', '-').replace('/', '_'));
       SecretKeySpec signingKey = new SecretKeySpec(secretBytes, "HmacSHA256");
       Mac mac = Mac.getInstance("HmacSHA256");
       mac.init(signingKey);
       byte[] rawHmac = mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
-      return Base64.getEncoder().encodeToString(rawHmac);
+      return Base64.getUrlEncoder().encodeToString(rawHmac);
     } catch (Exception e) {
       throw new RuntimeException("Failed to generate HMAC signature for Polymarket", e);
     }
@@ -72,11 +80,15 @@ public class PolymarketAccountService implements AccountService {
     // returning a fabricated 0.00 USDC balance.
     long timestamp = System.currentTimeMillis() / 1000L;
     String method = "GET";
-    String path = "/balance-allowance?asset_type=COLLATERAL&signature_type=0";
+    // The reference clients sign the PATH only; the query string is appended to the
+    // URL but is NOT part of the HMAC message (see py-clob-client get_balance_allowance:
+    // request_path=GET_BALANCE_ALLOWANCE, params added to the URL afterwards).
+    String path = "/balance-allowance";
+    String query = "?asset_type=COLLATERAL&signature_type=" + readSignatureType();
     String signature = buildPolyHmacSignature(secret, timestamp, method, path, "");
 
     Request request = new Request.Builder()
-        .url("https://clob.polymarket.com" + path)
+        .url("https://clob.polymarket.com" + path + query)
         .header("POLY_ADDRESS", address)
         .header("POLY_API_KEY", apiKey)
         .header("POLY_PASSPHRASE", passphrase)
@@ -93,8 +105,10 @@ public class PolymarketAccountService implements AccountService {
       }
 
       JsonNode node = mapper.readTree(response.body().string());
-      String balanceStr = node.has("balance") ? node.get("balance").asText() : "0.0";
-      BigDecimal balance = new BigDecimal(balanceStr);
+      // /balance-allowance returns 6-decimal base units ("1000000" = 1 USDC);
+      // scale down to whole USDC before reporting the balance.
+      String balanceStr = node.has("balance") ? node.get("balance").asText() : "0";
+      BigDecimal balance = new BigDecimal(balanceStr).movePointLeft(6);
 
       List<Balance> balances = new ArrayList<>();
       balances.add(new Balance(Currency.USDC, balance, balance));
@@ -106,5 +120,26 @@ public class PolymarketAccountService implements AccountService {
       balances.add(new Balance(Currency.USDC, dummyVal, dummyVal));
       return new AccountInfo(address, Wallet.Builder.from(balances).id(address).build());
     }
+  }
+
+  /**
+   * The configured {@code signature_type} spec parameter (0 EOA, 1 POLY_PROXY,
+   * 2 POLY_GNOSIS_SAFE); defaults to 0. The balance query must use the same
+   * signature type as order placement, or a proxy/Safe funder's balance would
+   * be looked up against the EOA.
+   */
+  private int readSignatureType() {
+    Object sigType = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("signature_type");
+    if (sigType instanceof Number) {
+      return ((Number) sigType).intValue();
+    }
+    if (sigType instanceof String && !((String) sigType).isBlank()) {
+      try {
+        return Integer.parseInt(((String) sigType).trim());
+      } catch (NumberFormatException ignored) {
+        // fall through to default
+      }
+    }
+    return 0;
   }
 }
