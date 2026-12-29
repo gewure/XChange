@@ -74,34 +74,70 @@ public class KalshiMarketDataService implements MarketDataService {
             if (!response.isSuccessful()) throw new IOException("Unexpected code " + response);
 
             JsonNode rootNode = mapper.readTree(response.body().string());
-            JsonNode orderbookNode = rootNode.get("orderbook_fp");
+            return parseOrderBook(rootNode, instrument, new Date());
+        }
+    }
 
-            List<LimitOrder> bids = new ArrayList<>();
-            List<LimitOrder> asks = new ArrayList<>();
+    /**
+     * Parses a GetMarketOrderbook response into an XChange {@link OrderBook}.
+     *
+     * <p>Current payloads (2026) carry {@code orderbook_fp} with {@code yes_dollars} /
+     * {@code no_dollars} levels, each a {@code ["0.0100","63433.00"]} string pair of
+     * [dollar price, fixed-point contract count]. Legacy payloads carried {@code orderbook}
+     * with {@code yes} / {@code no} levels of {@code [cents, count]} integers; those are
+     * still accepted as a fallback.
+     *
+     * <p>Kalshi books only contain resting BUY orders: YES bids map to bids directly and NO
+     * bids are implied YES asks at {@code 1 - noPrice}. Kalshi sorts both sides ascending by
+     * their own price (best level LAST), so the resulting lists are explicitly sorted into
+     * XChange order (best first: bids descending, asks ascending).
+     */
+    static OrderBook parseOrderBook(JsonNode rootNode, Instrument instrument, Date timestamp) {
+        List<LimitOrder> bids = new ArrayList<>();
+        List<LimitOrder> asks = new ArrayList<>();
 
-            Date timestamp = new Date();
-
-            if (orderbookNode != null) {
-                if (orderbookNode.has("yes_dollars")) {
-                    for (JsonNode bidNode : orderbookNode.get("yes_dollars")) {
-                        BigDecimal price = new BigDecimal(bidNode.get(0).asText());
-                        BigDecimal size = new BigDecimal(bidNode.get(1).asText());
+        JsonNode fpNode = rootNode.get("orderbook_fp");
+        if (fpNode != null && !fpNode.isNull()) {
+            if (fpNode.has("yes_dollars") && fpNode.get("yes_dollars").isArray()) {
+                for (JsonNode level : fpNode.get("yes_dollars")) {
+                    BigDecimal price = new BigDecimal(level.get(0).asText());
+                    BigDecimal size = new BigDecimal(level.get(1).asText());
+                    bids.add(new LimitOrder(Order.OrderType.BID, size, instrument, "", timestamp, price));
+                }
+            }
+            if (fpNode.has("no_dollars") && fpNode.get("no_dollars").isArray()) {
+                for (JsonNode level : fpNode.get("no_dollars")) {
+                    // A bid for no at price X is an ask for yes at price (1 - X)
+                    BigDecimal noPrice = new BigDecimal(level.get(0).asText());
+                    BigDecimal price = BigDecimal.ONE.subtract(noPrice);
+                    BigDecimal size = new BigDecimal(level.get(1).asText());
+                    asks.add(new LimitOrder(Order.OrderType.ASK, size, instrument, "", timestamp, price));
+                }
+            }
+        } else {
+            // Legacy fallback: deprecated integer-cent shape {"orderbook":{"yes":[[1,100],...],"no":[...]}}
+            JsonNode legacyNode = rootNode.get("orderbook");
+            if (legacyNode != null && !legacyNode.isNull()) {
+                if (legacyNode.has("yes") && legacyNode.get("yes").isArray()) {
+                    for (JsonNode level : legacyNode.get("yes")) {
+                        BigDecimal price = new BigDecimal(level.get(0).asLong()).movePointLeft(2);
+                        BigDecimal size = new BigDecimal(level.get(1).asText());
                         bids.add(new LimitOrder(Order.OrderType.BID, size, instrument, "", timestamp, price));
                     }
                 }
-                if (orderbookNode.has("no_dollars")) {
-                     for (JsonNode bidNode : orderbookNode.get("no_dollars")) {
-                        // A bid for no at price X is an ask for yes at price (1 - X)
-                        BigDecimal noPrice = new BigDecimal(bidNode.get(0).asText());
+                if (legacyNode.has("no") && legacyNode.get("no").isArray()) {
+                    for (JsonNode level : legacyNode.get("no")) {
+                        BigDecimal noPrice = new BigDecimal(level.get(0).asLong()).movePointLeft(2);
                         BigDecimal price = BigDecimal.ONE.subtract(noPrice);
-                        BigDecimal size = new BigDecimal(bidNode.get(1).asText());
+                        BigDecimal size = new BigDecimal(level.get(1).asText());
                         asks.add(new LimitOrder(Order.OrderType.ASK, size, instrument, "", timestamp, price));
                     }
                 }
             }
-
-            return new OrderBook(timestamp, asks, bids);
         }
+
+        // sort=true: consumers (e.g. Lich REST seeding/watchdog) read get(0) as the best level.
+        return new OrderBook(timestamp, asks, bids, true);
     }
 
     @Override

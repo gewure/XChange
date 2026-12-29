@@ -239,6 +239,17 @@ public class PolymarketStreamingService extends JsonNettyStreamingService {
       LOG.debug("Received pong from Polymarket — connection alive");
       return;
     }
+    // The initial snapshot is an ARRAY of book objects, one per subscribed asset id. Route each
+    // element to its own asset channel; delivering the whole array to just the first element's
+    // channel (the default getChannelNameFromMessage path) would drop every other asset's book.
+    if (message.isArray()) {
+      for (JsonNode element : message) {
+        if (element.hasNonNull("asset_id")) {
+          handleChannelMessage(element.get("asset_id").asText(), element);
+        }
+      }
+      return;
+    }
     if (message.has("event_type") && "price_change".equals(message.get("event_type").asText())) {
       if (message.has("price_changes") && message.get("price_changes").isArray()) {
         java.util.Set<String> assetIds = new java.util.HashSet<>();

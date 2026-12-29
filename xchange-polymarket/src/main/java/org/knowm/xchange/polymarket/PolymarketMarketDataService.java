@@ -52,32 +52,47 @@ public class PolymarketMarketDataService implements MarketDataService {
             if (!response.isSuccessful()) throw new IOException("Unexpected code " + response);
 
             JsonNode rootNode = mapper.readTree(response.body().string());
-            List<LimitOrder> bids = new ArrayList<>();
-            List<LimitOrder> asks = new ArrayList<>();
-
-            Date timestamp = null;
-            if (rootNode.has("timestamp")) {
-                timestamp = new Date(Long.parseLong(rootNode.get("timestamp").asText()));
-            }
-
-            if (rootNode.has("bids")) {
-                for (JsonNode bidNode : rootNode.get("bids")) {
-                    BigDecimal price = new BigDecimal(bidNode.get("price").asText());
-                    BigDecimal size = new BigDecimal(bidNode.get("size").asText());
-                    bids.add(new LimitOrder(Order.OrderType.BID, size, instrument, "", timestamp, price));
-                }
-            }
-
-            if (rootNode.has("asks")) {
-                for (JsonNode askNode : rootNode.get("asks")) {
-                    BigDecimal price = new BigDecimal(askNode.get("price").asText());
-                    BigDecimal size = new BigDecimal(askNode.get("size").asText());
-                    asks.add(new LimitOrder(Order.OrderType.ASK, size, instrument, "", timestamp, price));
-                }
-            }
-
-            return new OrderBook(timestamp, asks, bids);
+            return parseOrderBook(rootNode, instrument);
         }
+    }
+
+    /**
+     * Parses a CLOB GET /book response into an XChange {@link OrderBook}.
+     *
+     * <p>The venue returns {@code bids} and {@code asks} as arrays of {@code {"price","size"}}
+     * string objects sorted worst-to-best (bids ascending, asks descending — live-verified
+     * 2026-12-30), so the lists are explicitly sorted into XChange order (best level first).
+     * The older snapshot key pair {@code buys}/{@code sells} is accepted as a fallback.
+     */
+    static OrderBook parseOrderBook(JsonNode rootNode, Instrument instrument) {
+        List<LimitOrder> bids = new ArrayList<>();
+        List<LimitOrder> asks = new ArrayList<>();
+
+        Date timestamp = null;
+        if (rootNode.hasNonNull("timestamp")) {
+            timestamp = new Date(Long.parseLong(rootNode.get("timestamp").asText()));
+        }
+
+        JsonNode bidsNode = rootNode.has("bids") ? rootNode.get("bids") : rootNode.get("buys");
+        if (bidsNode != null && bidsNode.isArray()) {
+            for (JsonNode bidNode : bidsNode) {
+                BigDecimal price = new BigDecimal(bidNode.get("price").asText());
+                BigDecimal size = new BigDecimal(bidNode.get("size").asText());
+                bids.add(new LimitOrder(Order.OrderType.BID, size, instrument, "", timestamp, price));
+            }
+        }
+
+        JsonNode asksNode = rootNode.has("asks") ? rootNode.get("asks") : rootNode.get("sells");
+        if (asksNode != null && asksNode.isArray()) {
+            for (JsonNode askNode : asksNode) {
+                BigDecimal price = new BigDecimal(askNode.get("price").asText());
+                BigDecimal size = new BigDecimal(askNode.get("size").asText());
+                asks.add(new LimitOrder(Order.OrderType.ASK, size, instrument, "", timestamp, price));
+            }
+        }
+
+        // sort=true: consumers (e.g. Lich watchdog) read get(0) as the best level.
+        return new OrderBook(timestamp, asks, bids, true);
     }
 
     @Override

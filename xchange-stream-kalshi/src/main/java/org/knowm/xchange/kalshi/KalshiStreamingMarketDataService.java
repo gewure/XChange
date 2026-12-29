@@ -97,7 +97,14 @@ public class KalshiStreamingMarketDataService implements StreamingMarketDataServ
         throw new UnsupportedOperationException();
     }
 
-    private static class KalshiOrderBook {
+    /**
+     * Local book rebuilt from {@code orderbook_snapshot} / {@code orderbook_delta} WS messages.
+     * Current (2026) message fields are {@code yes_dollars_fp}/{@code no_dollars_fp} snapshot
+     * levels of [dollar-price string, fp-count string] pairs and {@code price_dollars} /
+     * {@code delta_fp} delta fields; the deprecated integer-cent fields ({@code yes}/{@code no},
+     * {@code price}/{@code delta}) are still accepted as a fallback. Package-private for tests.
+     */
+    static class KalshiOrderBook {
         private final Instrument instrument;
         // Bids: Yes side. Higher price is better. (Reverse order: highest first)
         private final TreeMap<BigDecimal, BigDecimal> bids = new TreeMap<>(java.util.Collections.reverseOrder());
@@ -132,12 +139,38 @@ public class KalshiStreamingMarketDataService implements StreamingMarketDataServ
                     }
                 }
             }
+            // Legacy fallback: deprecated integer-cent snapshot fields "yes"/"no".
+            if (!msg.has("yes_dollars_fp") && msg.has("yes")) {
+                for (JsonNode level : msg.get("yes")) {
+                    BigDecimal price = new BigDecimal(level.get(0).asLong()).movePointLeft(2);
+                    BigDecimal size = new BigDecimal(level.get(1).asText());
+                    if (size.compareTo(BigDecimal.ZERO) > 0) {
+                        bids.put(price, size);
+                    }
+                }
+            }
+            if (!msg.has("no_dollars_fp") && msg.has("no")) {
+                for (JsonNode level : msg.get("no")) {
+                    BigDecimal noPrice = new BigDecimal(level.get(0).asLong()).movePointLeft(2);
+                    BigDecimal askPrice = BigDecimal.ONE.subtract(noPrice);
+                    BigDecimal size = new BigDecimal(level.get(1).asText());
+                    if (size.compareTo(BigDecimal.ZERO) > 0) {
+                        asks.put(askPrice, size);
+                    }
+                }
+            }
             lastUpdate = new Date();
         }
 
         public synchronized void applyDelta(JsonNode msg) {
-            BigDecimal price = new BigDecimal(msg.get("price_dollars").asText());
-            BigDecimal deltaSize = new BigDecimal(msg.get("delta_fp").asText());
+            // Current fields: price_dollars (dollar string) + delta_fp (fp string);
+            // legacy fallback: price (integer cents) + delta (integer count).
+            BigDecimal price = msg.hasNonNull("price_dollars")
+                    ? new BigDecimal(msg.get("price_dollars").asText())
+                    : new BigDecimal(msg.get("price").asLong()).movePointLeft(2);
+            BigDecimal deltaSize = msg.hasNonNull("delta_fp")
+                    ? new BigDecimal(msg.get("delta_fp").asText())
+                    : new BigDecimal(msg.get("delta").asText());
             String side = msg.get("side").asText();
 
             if ("yes".equals(side)) {

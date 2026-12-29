@@ -82,35 +82,8 @@ public class PolymarketStreamingMarketDataService implements StreamingMarketData
 
       return mergedObservable
           .map(jsonNode -> {
-               if (jsonNode.isArray() && jsonNode.size() > 0) {
-                    JsonNode node = jsonNode.get(0);
-                    if (node.has("bids") && node.has("asks")) {
-                         String msgAssetId = node.has("asset_id") ? node.get("asset_id").asText() : null;
-                         if (msgAssetId != null && (msgAssetId.equals(finalYesTokenId) || msgAssetId.equals(finalNoTokenId))) {
-                             LocalOrderBook targetBook = orderBooks.computeIfAbsent(msgAssetId, k -> new LocalOrderBook());
-                             targetBook.handleSnapshot(node);
-                         }
-                    }
-               } else if (jsonNode.has("event_type") && "book".equals(jsonNode.get("event_type").asText())) {
-                    String msgAssetId = jsonNode.has("asset_id") ? jsonNode.get("asset_id").asText() : null;
-                    if (msgAssetId != null && (msgAssetId.equals(finalYesTokenId) || msgAssetId.equals(finalNoTokenId))) {
-                        LocalOrderBook targetBook = orderBooks.computeIfAbsent(msgAssetId, k -> new LocalOrderBook());
-                        targetBook.handleSnapshot(jsonNode);
-                    }
-               } else if (jsonNode.has("event_type") && "price_change".equals(jsonNode.get("event_type").asText())) {
-                    if (jsonNode.has("price_changes") && jsonNode.get("price_changes").isArray()) {
-                        for (JsonNode changeNode : jsonNode.get("price_changes")) {
-                            if (changeNode.has("asset_id")) {
-                                String changeAssetId = changeNode.get("asset_id").asText();
-                                if (changeAssetId.equals(finalYesTokenId) || changeAssetId.equals(finalNoTokenId)) {
-                                    LocalOrderBook targetBook = orderBooks.computeIfAbsent(changeAssetId, k -> new LocalOrderBook());
-                                    targetBook.handleSingleDelta(changeNode, jsonNode.get("timestamp"));
-                                }
-                            }
-                        }
-                    }
-               }
-               
+               applyMessage(orderBooks, jsonNode, finalYesTokenId, finalNoTokenId);
+
                LocalOrderBook yesBook = orderBooks.computeIfAbsent(finalYesTokenId, k -> new LocalOrderBook());
                LocalOrderBook noBook = finalNoTokenId != null ? orderBooks.computeIfAbsent(finalNoTokenId, k -> new LocalOrderBook()) : null;
                
@@ -127,7 +100,70 @@ public class PolymarketStreamingMarketDataService implements StreamingMarketData
           });
   }
 
-  private static class LocalOrderBook {
+  /**
+   * Applies one market-channel WebSocket message to the per-asset local books.
+   *
+   * <p>Handled shapes (live contract as of 2026-12):
+   * <ul>
+   *   <li>the initial snapshot: an ARRAY of {@code book} objects, one per subscribed asset id —
+   *       every element is applied, not just the first</li>
+   *   <li>{@code {"event_type":"book","asset_id":...,"bids":[...],"asks":[...]}} (the legacy
+   *       {@code buys}/{@code sells} keys are accepted too)</li>
+   *   <li>{@code {"event_type":"price_change","price_changes":[{"asset_id":...,"price":...,
+   *       "size":...,"side":"BUY"|"SELL"},...]}} — batched shape, asset id per entry</li>
+   *   <li>{@code {"event_type":"price_change","asset_id":...,"changes":[{"price":...,"size":...,
+   *       "side":...},...]}} — per-asset shape</li>
+   * </ul>
+   *
+   * Package-private (static) for unit tests.
+   */
+  static void applyMessage(java.util.Map<String, LocalOrderBook> orderBooks, JsonNode jsonNode,
+          String yesTokenId, String noTokenId) {
+      if (jsonNode.isArray()) {
+          for (JsonNode element : jsonNode) {
+              applyMessage(orderBooks, element, yesTokenId, noTokenId);
+          }
+          return;
+      }
+
+      String eventType = jsonNode.path("event_type").asText();
+      boolean looksLikeSnapshot = "book".equals(eventType) || jsonNode.has("bids") || jsonNode.has("buys");
+      if (looksLikeSnapshot && jsonNode.hasNonNull("asset_id")) {
+          String msgAssetId = jsonNode.get("asset_id").asText();
+          if (msgAssetId.equals(yesTokenId) || msgAssetId.equals(noTokenId)) {
+              orderBooks.computeIfAbsent(msgAssetId, k -> new LocalOrderBook()).handleSnapshot(jsonNode);
+          }
+          return;
+      }
+
+      if ("price_change".equals(eventType)) {
+          JsonNode timestampNode = jsonNode.get("timestamp");
+          // Batched shape: price_changes[] with an asset_id on every entry.
+          if (jsonNode.has("price_changes") && jsonNode.get("price_changes").isArray()) {
+              for (JsonNode changeNode : jsonNode.get("price_changes")) {
+                  if (changeNode.hasNonNull("asset_id")) {
+                      String changeAssetId = changeNode.get("asset_id").asText();
+                      if (changeAssetId.equals(yesTokenId) || changeAssetId.equals(noTokenId)) {
+                          orderBooks.computeIfAbsent(changeAssetId, k -> new LocalOrderBook())
+                                  .handleSingleDelta(changeNode, timestampNode);
+                      }
+                  }
+              }
+          }
+          // Per-asset shape: top-level asset_id with changes[].
+          if (jsonNode.has("changes") && jsonNode.get("changes").isArray() && jsonNode.hasNonNull("asset_id")) {
+              String msgAssetId = jsonNode.get("asset_id").asText();
+              if (msgAssetId.equals(yesTokenId) || msgAssetId.equals(noTokenId)) {
+                  LocalOrderBook targetBook = orderBooks.computeIfAbsent(msgAssetId, k -> new LocalOrderBook());
+                  for (JsonNode changeNode : jsonNode.get("changes")) {
+                      targetBook.handleSingleDelta(changeNode, timestampNode);
+                  }
+              }
+          }
+      }
+  }
+
+  static class LocalOrderBook {
       private final java.util.TreeMap<BigDecimal, BigDecimal> bids = new java.util.TreeMap<>(java.util.Comparator.reverseOrder());
       private final java.util.TreeMap<BigDecimal, BigDecimal> asks = new java.util.TreeMap<>();
       private Date lastTimestamp = new Date();
@@ -135,21 +171,28 @@ public class PolymarketStreamingMarketDataService implements StreamingMarketData
       public synchronized void handleSnapshot(JsonNode node) {
           bids.clear();
           asks.clear();
-          if (node.has("timestamp")) {
+          if (node.hasNonNull("timestamp")) {
               lastTimestamp = new Date(Long.parseLong(node.get("timestamp").asText()));
           }
-          if (node.has("bids")) {
-              for (JsonNode bidNode : node.get("bids")) {
+          // Current snapshot keys are bids/asks; the legacy buys/sells pair is accepted too.
+          JsonNode bidsNode = node.has("bids") ? node.get("bids") : node.get("buys");
+          if (bidsNode != null && bidsNode.isArray()) {
+              for (JsonNode bidNode : bidsNode) {
                   BigDecimal price = new BigDecimal(bidNode.get("price").asText());
                   BigDecimal size = new BigDecimal(bidNode.get("size").asText());
-                  bids.put(price, size);
+                  if (size.signum() != 0) {
+                      bids.put(price, size);
+                  }
               }
           }
-          if (node.has("asks")) {
-              for (JsonNode askNode : node.get("asks")) {
+          JsonNode asksNode = node.has("asks") ? node.get("asks") : node.get("sells");
+          if (asksNode != null && asksNode.isArray()) {
+              for (JsonNode askNode : asksNode) {
                   BigDecimal price = new BigDecimal(askNode.get("price").asText());
                   BigDecimal size = new BigDecimal(askNode.get("size").asText());
-                  asks.put(price, size);
+                  if (size.signum() != 0) {
+                      asks.put(price, size);
+                  }
               }
           }
       }
