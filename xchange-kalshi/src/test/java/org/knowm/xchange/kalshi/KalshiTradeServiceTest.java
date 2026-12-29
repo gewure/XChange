@@ -106,7 +106,7 @@ public class KalshiTradeServiceTest {
     verify(mockClient).newCall(requestCaptor.capture());
     
     Request sentRequest = requestCaptor.getValue();
-    assertThat(sentRequest.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/orders");
+    assertThat(sentRequest.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders");
     assertThat(sentRequest.header("KALSHI-ACCESS-KEY")).isEqualTo("test-api-key");
     assertThat(sentRequest.header("KALSHI-ACCESS-SIGNATURE")).isEqualTo("test-signature");
     
@@ -117,10 +117,10 @@ public class KalshiTradeServiceTest {
     String bodyString = buffer.readUtf8();
     
     assertThat(bodyString).contains("\"ticker\":\"BTC-26MAY26-T60000\"");
-    assertThat(bodyString).contains("\"action\":\"buy\"");
-    assertThat(bodyString).contains("\"yes_price\":55");
-    assertThat(bodyString).contains("\"no_price\":45");
-    assertThat(bodyString).contains("\"count\":10");
+    assertThat(bodyString).contains("\"side\":\"bid\"");
+    assertThat(bodyString).contains("\"price\":\"0.5500\"");
+    assertThat(bodyString).contains("\"count\":\"10.00\"");
+    assertThat(bodyString).contains("\"time_in_force\":\"good_till_canceled\"");
   }
 
   @Test
@@ -152,7 +152,7 @@ public class KalshiTradeServiceTest {
     verify(mockClient).newCall(requestCaptor.capture());
 
     Request sentRequest = requestCaptor.getValue();
-    assertThat(sentRequest.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/orders/ord-12345");
+    assertThat(sentRequest.url().toString()).isEqualTo("https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders/ord-12345");
     assertThat(sentRequest.method()).isEqualTo("DELETE");
   }
 
@@ -184,10 +184,8 @@ public class KalshiTradeServiceTest {
     cap.getValue().body().writeTo(buf);
     String body = buf.readUtf8();
     assertThat(body).contains("\"ticker\":\"BTC-13JUN26-T60000\"");
-    assertThat(body).contains("\"side\":\"yes\"");
-    assertThat(body).contains("\"action\":\"buy\"");
-    assertThat(body).contains("\"yes_price\":60");
-    assertThat(body).contains("\"no_price\":40");
+    assertThat(body).contains("\"side\":\"bid\"");
+    assertThat(body).contains("\"price\":\"0.6000\"");
   }
 
   @Test
@@ -218,11 +216,9 @@ public class KalshiTradeServiceTest {
     cap.getValue().body().writeTo(buf);
     String body = buf.readUtf8();
     assertThat(body).contains("\"ticker\":\"BTC-13JUN26-T60000\"");
-    assertThat(body).contains("\"side\":\"no\"");
-    assertThat(body).contains("\"action\":\"buy\"");
-    // For NO side: no_price = the limit (60), yes_price = 100 - 60 = 40
-    assertThat(body).contains("\"no_price\":60");
-    assertThat(body).contains("\"yes_price\":40");
+    assertThat(body).contains("\"side\":\"ask\"");
+    // Buying NO at 0.60 rests on the YES book as an ASK at 1 - 0.60.
+    assertThat(body).contains("\"price\":\"0.4000\"");
   }
 
   @Test
@@ -253,8 +249,7 @@ public class KalshiTradeServiceTest {
     okio.Buffer buf = new okio.Buffer();
     cap.getValue().body().writeTo(buf);
     String body = buf.readUtf8();
-    assertThat(body).contains("\"yes_price\":56");
-    assertThat(body).contains("\"no_price\":44");
+    assertThat(body).contains("\"price\":\"0.5600\"");
   }
 
   @Test
@@ -283,8 +278,7 @@ public class KalshiTradeServiceTest {
     okio.Buffer buf = new okio.Buffer();
     cap.getValue().body().writeTo(buf);
     String body = buf.readUtf8();
-    assertThat(body).contains("\"yes_price\":99");
-    assertThat(body).contains("\"no_price\":1");
+    assertThat(body).contains("\"price\":\"0.9900\"");
   }
 
   @Test
@@ -357,5 +351,37 @@ public class KalshiTradeServiceTest {
 
     java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-fail");
     assertThat(orders).isEmpty();
+  }
+
+  /**
+   * V2 read shape: outcome_side/book_side plus *_dollars/*_fp fields must be
+   * preferred over the legacy cents/quantity fields when present.
+   */
+  @Test
+  void testGetOrder_parsesV2DollarAndFpFields() throws Exception {
+    mockResponseBody = ResponseBody.create(
+        "{\"order\":{\"order_id\":\"ord-v2\",\"status\":\"executed\","
+            + "\"outcome_side\":\"yes\",\"book_side\":\"bid\","
+            + "\"yes_price_dollars\":\"0.6200\",\"no_price_dollars\":\"0.3800\","
+            + "\"fill_count_fp\":\"10.00\",\"remaining_count_fp\":\"0.00\","
+            + "\"ticker\":\"BTC-26MAY26-T60000\"}}",
+        MediaType.get("application/json"));
+    mockResponse = new Response.Builder()
+        .request(dummyRequest)
+        .protocol(Protocol.HTTP_1_1)
+        .code(200)
+        .message("OK")
+        .body(mockResponseBody)
+        .build();
+    when(mockCall.execute()).thenReturn(mockResponse);
+
+    java.util.Collection<org.knowm.xchange.dto.Order> orders = tradeService.getOrder("ord-v2");
+
+    assertThat(orders).hasSize(1);
+    org.knowm.xchange.dto.Order o = orders.iterator().next();
+    assertThat(o.getStatus()).isEqualTo(org.knowm.xchange.dto.Order.OrderStatus.FILLED);
+    assertThat(o.getType()).isEqualTo(OrderType.BID);
+    assertThat(o.getAveragePrice()).isEqualByComparingTo("0.6200");
+    assertThat(o.getCumulativeAmount()).isEqualByComparingTo("10.00");
   }
 }

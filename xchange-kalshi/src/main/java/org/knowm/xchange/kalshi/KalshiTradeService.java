@@ -70,40 +70,48 @@ public class KalshiTradeService implements TradeService {
     if (pairBase.contains("/")) pairBase = pairBase.split("/")[0];
     String ticker = resolveKalshiTicker(pairBase);
 
-    // Derive Kalshi `side` (yes/no) from our pair direction. Pre-fix this
-    // field was omitted, so Kalshi defaulted unpredictably and DOWN orders
-    // ended up buying YES contracts.
+    // Our -DOWN pairs trade the NO leg of the same Kalshi series.
     boolean isDown = pairBase.toUpperCase().contains("-DOWN");
-    String side = isDown ? "no" : "yes";
 
-    String action = limitOrder.getType() == OrderType.BID ? "buy" : "sell";
+    // === Kalshi V2 events order endpoint ==================================
+    // The legacy POST /portfolio/orders returns 410 deprecated_v1_order_endpoint
+    // (verified 2026-12). The current endpoint is POST /portfolio/events/orders
+    // and expresses orders in YES-BOOK terms:
+    //   side  = "bid" (buy YES) | "ask" (sell YES)
+    //   price = YES price in DOLLARS as a fixed-point string (e.g. "0.5600")
+    //   count = contracts as a fixed-point string (e.g. "10.00")
+    // Our contract legs map onto the YES book as:
+    //   buy YES / sell NO  -> bid     sell YES / buy NO -> ask
+    // (a resting NO buy IS a YES ask at 1 - noPrice, and vice versa).
+    boolean buyContract = limitOrder.getType() == OrderType.BID;
+    String bookSide = (buyContract != isDown) ? "bid" : "ask";
 
     BigDecimal limitPrice = limitOrder.getLimitPrice();
-    // Kalshi prices the YES and NO legs in integer cents (1¢ = 0.01). Round
-    // HALF_UP rather than truncate — `intValue()` alone would silently floor
-    // 0.555 → 55¢ and lose 0.5¢ of operator intent. Also clamp to [1, 99] so
-    // an out-of-range limit doesn't generate a 0 or 100 cent (degenerate) order.
-    int sideCents = limitPrice.multiply(BigDecimal.valueOf(100))
-            .setScale(0, java.math.RoundingMode.HALF_UP).intValue();
-    sideCents = Math.max(1, Math.min(99, sideCents));
-    int yesPriceCents = isDown ? (100 - sideCents) : sideCents;
-    int noPriceCents = 100 - yesPriceCents;
+    // The caller quotes OUR contract's price (NO price for -DOWN pairs);
+    // convert to the YES scale, round to the venue's cent grid HALF_UP and
+    // clamp to [0.01, 0.99] so an out-of-range limit can't produce a
+    // degenerate 0/1 order.
+    BigDecimal yesPrice = isDown ? BigDecimal.ONE.subtract(limitPrice) : limitPrice;
+    yesPrice = yesPrice.setScale(2, java.math.RoundingMode.HALF_UP)
+            .max(new BigDecimal("0.01"))
+            .min(new BigDecimal("0.99"));
+    String priceStr = yesPrice.setScale(4, java.math.RoundingMode.HALF_UP).toPlainString();
 
     BigDecimal amount = limitOrder.getOriginalAmount();
-    int count = amount.intValue();
+    // Whole contracts (legacy behavior), serialized in the fp-string format.
+    long contracts = Math.max(1L, amount.setScale(0, java.math.RoundingMode.DOWN).longValue());
+    String countStr = contracts + ".00";
 
     String clientOrderId = "tr-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-    String path = "/portfolio/orders";
+    String path = "/portfolio/events/orders";
 
     ObjectNode body = mapper.createObjectNode();
     body.put("ticker", ticker);
-    body.put("action", action);
-    body.put("side", side);
-    body.put("type", "limit");
-    body.put("yes_price", yesPriceCents);
-    body.put("no_price", noPriceCents);
-    body.put("count", count);
     body.put("client_order_id", clientOrderId);
+    body.put("side", bookSide);
+    body.put("count", countStr);
+    body.put("price", priceStr);
+    body.put("time_in_force", "good_till_canceled");
 
     String jsonBody = mapper.writeValueAsString(body);
     String timestamp = KalshiDigest.getCalibratedTimestamp(digest);
@@ -142,7 +150,9 @@ public class KalshiTradeService implements TradeService {
       throw new ExchangeException("Exchange credentials not configured");
     }
 
-    String path = "/portfolio/orders/" + orderId;
+    // Legacy DELETE /portfolio/orders/{id} is 410-deprecated; cancels moved to
+    // the V2 events order endpoint (verified 2026-12).
+    String path = "/portfolio/events/orders/" + orderId;
     String timestamp = KalshiDigest.getCalibratedTimestamp(digest);
     String signature = digest.sign(timestamp, "DELETE", "/trade-api/v2" + path);
 
@@ -260,23 +270,47 @@ public class KalshiTradeService implements TradeService {
         default:          xchangeStatus = OrderStatus.UNKNOWN; break;
       }
 
-      String sideStr = order.path("side").asText("yes");
-      boolean isYes = "yes".equalsIgnoreCase(sideStr);
-      OrderType type = isYes ? OrderType.BID : OrderType.ASK;
+      // V2 responses expose outcome/book sides and *_dollars/*_fp fields;
+      // older payload shapes carried side + integer cents + *_quantity. Parse
+      // the new fields first and fall back so both shapes resolve.
+      String outcomeSide = order.hasNonNull("outcome_side")
+          ? order.path("outcome_side").asText("yes")
+          : order.path("side").asText("yes");
+      boolean isYes = "yes".equalsIgnoreCase(outcomeSide);
+      OrderType type;
+      String bookSide = order.path("book_side").asText("");
+      if ("bid".equalsIgnoreCase(bookSide)) {
+        type = OrderType.BID;
+      } else if ("ask".equalsIgnoreCase(bookSide)) {
+        type = OrderType.ASK;
+      } else {
+        type = isYes ? OrderType.BID : OrderType.ASK; // legacy heuristic
+      }
 
-      int priceCents = isYes
-          ? order.path("yes_price").asInt(0)
-          : order.path("no_price").asInt(0);
-      BigDecimal limitPrice = BigDecimal.valueOf(priceCents)
-          .divide(BigDecimal.valueOf(100), 4, java.math.RoundingMode.HALF_UP);
+      BigDecimal limitPrice;
+      if (order.hasNonNull("yes_price_dollars") || order.hasNonNull("no_price_dollars")) {
+        limitPrice = isYes
+            ? new BigDecimal(order.path("yes_price_dollars").asText("0"))
+            : new BigDecimal(order.path("no_price_dollars").asText("0"));
+      } else {
+        int priceCents = isYes
+            ? order.path("yes_price").asInt(0)
+            : order.path("no_price").asInt(0);
+        limitPrice = BigDecimal.valueOf(priceCents)
+            .divide(BigDecimal.valueOf(100), 4, java.math.RoundingMode.HALF_UP);
+      }
       // For NO legs the contract price is (1 - noPriceDollars) on the YES scale;
       // the executed entry price for a SELL is the YES probability they exited at.
       if (!isYes) {
         limitPrice = BigDecimal.ONE.subtract(limitPrice);
       }
 
-      BigDecimal filled = BigDecimal.valueOf(order.path("filled_quantity").asInt(0));
-      BigDecimal remaining = BigDecimal.valueOf(order.path("remaining_quantity").asInt(0));
+      BigDecimal filled = order.hasNonNull("fill_count_fp")
+          ? new BigDecimal(order.path("fill_count_fp").asText("0"))
+          : BigDecimal.valueOf(order.path("filled_quantity").asInt(0));
+      BigDecimal remaining = order.hasNonNull("remaining_count_fp")
+          ? new BigDecimal(order.path("remaining_count_fp").asText("0"))
+          : BigDecimal.valueOf(order.path("remaining_quantity").asInt(0));
       BigDecimal original = filled.add(remaining);
       if (original.signum() == 0) original = BigDecimal.ONE; // avoid 0 amount
 
